@@ -1,0 +1,24 @@
+title = "HookGuard gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Deterministic non-secret CI/smoke placeholder encryption key (base64 of 01234567890123456789012345678901)"
+regexes = [
+  '''MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=''',
+]
+paths = [
+  '''^\.github/workflows/load-nightly\.yml$''',
+  '''^\.github/workflows/ui-live-fanout\.yml$''',
+  '''^scripts/ci/compose_smoke\.sh$''',
+]
+
+[[allowlists]]
+description = "Empty shell variable initialization in webhook playground script"
+paths = [
+  '''^scripts/dev/webhook_sender\.sh$''',
+]
+regexes = [
+  '''secret=""''',
+]

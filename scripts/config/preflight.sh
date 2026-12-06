@@ -5,6 +5,7 @@ ENV_FILE=".env"
 OUTPUT_FORMAT="text"
 STRICT_MODE=false
 EXPECT_SERVICES_UP=false
+EXPECT_DEPS_UP=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -22,9 +23,12 @@ while [[ $# -gt 0 ]]; do
     --expect-services-up)
       EXPECT_SERVICES_UP=true
       ;;
+    --expect-deps-up)
+      EXPECT_DEPS_UP=true
+      ;;
     *)
       echo "Unknown argument: $1" >&2
-      echo "Usage: $0 [--env-file <path>] [--format text|json] [--strict] [--expect-services-up]" >&2
+      echo "Usage: $0 [--env-file <path>] [--format text|json] [--strict] [--expect-services-up] [--expect-deps-up]" >&2
       exit 1
       ;;
   esac
@@ -309,14 +313,14 @@ check_ports() {
     fi
     add_check "${name}=${value}"
 
-    if [[ "${EXPECT_SERVICES_UP}" == true ]]; then
+    if [[ "${EXPECT_SERVICES_UP}" == true ]] || { [[ "${EXPECT_DEPS_UP}" == true ]] && [[ "${name}" == "POSTGRES_PORT" || "${name}" == "REDIS_PORT" ]]; }; then
       if port_is_listening "${value}"; then
         add_check "Port ${value} (${name}) is listening"
       else
         if [[ "${STRICT_MODE}" == true ]]; then
-          add_error "Port ${value} (${name}) is not listening while --expect-services-up is set"
+          add_error "Port ${value} (${name}) is not listening"
         else
-          add_warning "Port ${value} (${name}) is not listening while --expect-services-up is set"
+          add_warning "Port ${value} (${name}) is not listening"
         fi
       fi
       continue

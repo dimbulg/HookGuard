@@ -85,12 +85,12 @@ jobs:
         run: |
           psql -h 127.0.0.1 -U hookguard -d hookguard -f docker/postgres/init.sql
       - name: Run preflight (strict)
-        run: ./scripts/config/preflight.sh --env-file .env.ci --strict
+        run: ./scripts/config/preflight.sh --env-file .env.ci --strict --expect-deps-up
       - name: Export preflight report (json)
         if: always()
         run: |
           mkdir -p artifacts
-          ./scripts/config/preflight.sh --env-file .env.ci --strict --format json > artifacts/preflight-ci.json || true
+          ./scripts/config/preflight.sh --env-file .env.ci --strict --expect-deps-up --format json > artifacts/preflight-ci.json || true
       - name: Upload preflight report
         if: always()
         uses: actions/upload-artifact@v4
