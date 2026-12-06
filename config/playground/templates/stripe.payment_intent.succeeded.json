@@ -1,0 +1,25 @@
+{
+  "id": "evt___EVENT_ID__",
+  "object": "event",
+  "api_version": "2025-09-30.clover",
+  "created": __TIMESTAMP_UNIX__,
+  "type": "__EVENT_TYPE__",
+  "livemode": false,
+  "pending_webhooks": 1,
+  "request": {
+    "id": null,
+    "idempotency_key": "ik___EVENT_ID__"
+  },
+  "data": {
+    "object": {
+      "id": "pi___EVENT_ID__",
+      "object": "payment_intent",
+      "amount": 4242,
+      "currency": "usd",
+      "status": "succeeded",
+      "metadata": {
+        "source": "hookguard-playground"
+      }
+    }
+  }
+}

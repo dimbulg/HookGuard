@@ -1,0 +1,19 @@
+{
+  "id": __ORDER_ID__,
+  "admin_graphql_api_id": "gid://shopify/Order/__ORDER_ID__",
+  "created_at": "__TIMESTAMP_ISO__",
+  "currency": "USD",
+  "email": "buyer@example.com",
+  "name": "#__ORDER_ID__",
+  "order_number": __ORDER_NUM__,
+  "source_name": "hookguard-playground",
+  "total_price": "42.42",
+  "line_items": [
+    {
+      "id": __LINE_ITEM_ID__,
+      "title": "Webhook Playground Item",
+      "quantity": 1,
+      "price": "42.42"
+    }
+  ]
+}

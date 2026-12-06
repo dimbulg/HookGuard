@@ -1,0 +1,5 @@
+node_modules/
+.next/
+.bun-tmp/
+.npm-cache/
+tmp/

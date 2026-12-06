@@ -1,0 +1,37 @@
+name: Feature Request
+description: Propose a new capability, integration, or DX improvement for HookGuard
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Ingress / Policies / Signatures
+        - Forwarder / Retries / Fanout / Circuit Breaker
+        - Management UI / API / RBAC
+        - Grok Build / MCP Server / AI Diagnostics
+        - SDK / OpenAPI / CLI
+        - Packaging / Deployment (Docker, Helm, Homebrew)
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What operational or developer workflow problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API, CLI, UI, or config design you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional workarounds or trade-offs you considered.

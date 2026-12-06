@@ -1,0 +1,65 @@
+{
+  "defaults": {
+    "min_accept_ratio": 0.95,
+    "max_p95_seconds": 8.0,
+    "max_p99_seconds": 12.0,
+    "max_lag": 75000,
+    "max_pending": 30000,
+    "max_retry_depth": 50000,
+    "max_dlq_depth": 10000
+  },
+  "groups": {
+    "success_like": {
+      "min_accept_ratio": 0.99,
+      "max_p95_seconds": 4.0,
+      "max_p99_seconds": 8.0
+    },
+    "degradation": {
+      "min_accept_ratio": 0.95,
+      "max_p95_seconds": 10.0,
+      "max_p99_seconds": 15.0
+    }
+  },
+  "scenarios": {
+    "burst-mixed": {
+      "max_lag": 30000,
+      "max_pending": 12000
+    },
+    "steady-small": {
+      "max_lag": 15000,
+      "max_pending": 8000
+    },
+    "flaky-downstream": {
+      "max_retry_depth": 15000
+    },
+    "slow-downstream": {
+      "max_retry_depth": 25000,
+      "max_lag": 40000
+    },
+    "prolonged-slow-downstream": {
+      "max_retry_depth": 40000,
+      "max_lag": 60000
+    },
+    "fanout-burst": {
+      "max_lag": 40000,
+      "max_pending": 18000,
+      "max_retry_depth": 35000
+    },
+    "endpoint-test-storm": {
+      "max_p95_seconds": 5.0,
+      "max_p99_seconds": 10.0
+    },
+    "bulk-replay-api": {
+      "max_p95_seconds": 4.0,
+      "max_p99_seconds": 8.0
+    },
+    "mass-replay": {
+      "max_lag": 45000,
+      "max_retry_depth": 30000
+    },
+    "large-payload": {
+      "max_p95_seconds": 8.0,
+      "max_p99_seconds": 14.0
+    }
+  }
+}

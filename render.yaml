@@ -1,0 +1,139 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# Deploy on Render:
+# https://render.com/deploy?repo=https://github.com/dimbulg/HookGuard
+
+databases:
+  - name: hookguard-db
+    plan: free
+    databaseName: hookguard
+    user: hookguard
+    ipAllowList: []
+    postgresMajorVersion: "15"
+
+services:
+  # Redis
+  - type: redis
+    name: hookguard-redis
+    plan: free
+    # noeviction prevents Redis from silently dropping webhook queue messages
+    # under memory pressure. Use noeviction so that pushes fail loudly rather
+    # than losing data (use allkeys-lru only for pure cache workloads).
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+  # Ingress - receives webhooks
+  - type: web
+    name: hookguard-ingress
+    runtime: docker
+    plan: free
+    dockerfilePath: ./ingress/Dockerfile
+    dockerContext: ./ingress
+    healthCheckPath: /healthz
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: REDIS_URL
+        fromService:
+          name: hookguard-redis
+          type: redis
+          property: connectionString
+      - key: INGRESS_REDIS_WAIT_REPLICAS
+        value: "0"
+      - key: INGRESS_REDIS_WAIT_TIMEOUT_MS
+        value: "1000"
+      - key: INGRESS_STRICT_REDIS_DURABILITY
+        value: "true"
+      - key: INGRESS_LOCAL_LIMITER_MAX_KEYS
+        value: "200000"
+      - key: INGRESS_RATE_LIMIT_PER_SLUG_RPS
+        value: "100"
+      - key: INGRESS_RATE_LIMIT_PER_IP_RPS
+        value: "200"
+      - key: HOOKGUARD_ENCRYPTION_KEY
+        sync: false
+
+  # Forwarder - delivers webhooks to downstream targets
+  - type: worker
+    name: hookguard-forwarder
+    runtime: docker
+    plan: free
+    dockerfilePath: ./forwarder/Dockerfile
+    dockerContext: ./forwarder
+    envVars:
+      - key: REDIS_URL
+        fromService:
+          name: hookguard-redis
+          type: redis
+          property: connectionString
+      - key: DATABASE_URL
+        fromDatabase:
+          name: hookguard-db
+          property: connectionString
+      - key: CONSUMER_ID
+        value: worker-1
+      - key: FORWARDER_ENDPOINT_RPS
+        value: "50"
+      - key: FORWARDER_MAX_RETRIES
+        value: "5"
+      - key: FORWARDER_RETRY_BASE_DELAY_SEC
+        value: "30"
+      - key: FORWARDER_ENDPOINT_MAX_INFLIGHT
+        value: "10"
+      - key: FORWARDER_SSRF_ALLOWLIST_HOSTS
+        sync: false
+      - key: FORWARDER_STREAM_CONCURRENCY
+        value: "32"
+      - key: FORWARDER_LOCAL_LIMITER_MAX_KEYS
+        value: "200000"
+      - key: HOOKGUARD_ENCRYPTION_KEY
+        sync: false
+
+  # Management UI - control plane dashboard/API
+  - type: web
+    name: hookguard-management
+    runtime: docker
+    plan: free
+    dockerfilePath: ./management/Dockerfile
+    dockerContext: ./management
+    healthCheckPath: /api/readyz
+    envVars:
+      - key: REDIS_URL
+        fromService:
+          name: hookguard-redis
+          type: redis
+          property: connectionString
+      - key: DATABASE_URL
+        fromDatabase:
+          name: hookguard-db
+          property: connectionString
+      - key: HOOKGUARD_API_KEY
+        generateValue: true
+      - key: HOOKGUARD_READONLY_API_KEY
+        sync: false
+      - key: HOOKGUARD_AUTH_KEYS_JSON
+        sync: false
+      - key: HOOKGUARD_DEFAULT_ORGANIZATION_ID
+        sync: false
+      - key: HOOKGUARD_SESSION_SECRET
+        sync: false
+      - key: MANAGEMENT_SSRF_ALLOWLIST_HOSTS
+        sync: false
+      - key: HOOKGUARD_ENCRYPTION_KEY
+        sync: false
+
+  # Cron - cleanup worker for old data (runs every 6 hours)
+  - type: worker
+    name: hookguard-cron
+    runtime: docker
+    plan: free
+    dockerfilePath: ./cron/Dockerfile
+    dockerContext: ./cron
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: hookguard-db
+          property: connectionString
+      - key: HOOKGUARD_RETENTION_DAYS
+        value: "7"
+      - key: HOOKGUARD_AUDIT_RETENTION_DAYS
+        value: "180"

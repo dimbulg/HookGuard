@@ -1,0 +1,156 @@
+groups:
+  - name: hookguard-ingress
+    interval: 30s
+    rules:
+      - alert: HookGuardIngressBacklogShedding
+        expr: increase(hookguard_ingress_stream_backlog_rejections_total[10m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          service: ingress
+        annotations:
+          summary: "Ingress is actively shedding webhook traffic"
+          description: "Ingress backlog guard has rejected requests for 10m. Check forwarder lag/pending and Redis pressure."
+
+      - alert: HookGuardIngressPolicyLookupErrors
+        expr: rate(hookguard_ingress_endpoint_policy_lookup_errors_total[5m]) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          service: ingress
+        annotations:
+          summary: "Ingress endpoint policy lookup errors are elevated"
+          description: "Policy lookup failures likely indicate Postgres connectivity/performance issues."
+
+      - alert: HookGuardIngressRecoveryFailures
+        expr: rate(hookguard_ingress_recovery_errors_total[10m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          service: ingress
+        annotations:
+          summary: "Ingress durable-write recovery worker is failing"
+          description: "Recovery worker reports errors. Check Redis/Postgres connectivity and recovery configuration."
+
+      - alert: HookGuardIngressRecoveryEnqueueSpike
+        expr: increase(hookguard_ingress_recovery_enqueued_events_total[15m]) > 100
+        for: 15m
+        labels:
+          severity: warning
+          service: ingress
+        annotations:
+          summary: "Ingress recovery is re-enqueueing many events"
+          description: "Large recovery volume indicates durable-write/publish gap incidents. Investigate Redis enqueue reliability."
+
+      - alert: HookGuardIngressRateLimitedShareHigh
+        expr: (sum(rate(hookguard_ingress_webhooks_total{outcome="rejected_rate_limit"}[10m])) / clamp_min(sum(rate(hookguard_ingress_webhooks_total[10m])), 0.001)) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+          service: ingress
+        annotations:
+          summary: "Ingress rate-limited share is high"
+          description: "More than 10% of ingress requests are being rate-limited for 15m. Re-evaluate limits or scale downstream capacity."
+
+  - name: hookguard-forwarder
+    interval: 30s
+    rules:
+      - alert: HookGuardForwarderDLQWriteFailures
+        expr: rate(hookguard_forwarder_dlq_write_failures_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+          service: forwarder
+        annotations:
+          summary: "Forwarder cannot write DLQ entries"
+          description: "DLQ write failures threaten terminal-failure observability and durability guarantees."
+
+      - alert: HookGuardForwarderDLQDepthHigh
+        expr: hookguard_forwarder_dlq_depth > 100
+        for: 15m
+        labels:
+          severity: warning
+          service: forwarder
+        annotations:
+          summary: "DLQ depth is high"
+          description: "DLQ backlog exceeded 100 entries for 15m. Inspect top failure reasons and affected endpoints."
+
+      - alert: HookGuardForwarderRetryQueueHigh
+        expr: hookguard_forwarder_retry_queue_depth > 1000
+        for: 20m
+        labels:
+          severity: warning
+          service: forwarder
+        annotations:
+          summary: "Retry queue depth is persistently high"
+          description: "Retries are accumulating. Check downstream endpoint health, backpressure limits, and worker scale."
+
+      - alert: HookGuardForwarderAckFailures
+        expr: rate(hookguard_forwarder_stream_ack_failures_total[5m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          service: forwarder
+        annotations:
+          summary: "Forwarder stream ACK failures detected"
+          description: "ACK failures can increase duplicate processing pressure. Investigate Redis health and latency."
+
+      - alert: HookGuardForwarderPELReclaimErrors
+        expr: rate(hookguard_forwarder_pel_reclaim_errors_total[5m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+          service: forwarder
+        annotations:
+          summary: "Forwarder stale-PEL reclaim is failing"
+          description: "XAUTOCLAIM reclaim errors may block recovery from dead consumer pending entries."
+
+      - alert: HookGuardForwarderDeliverySuccessRateLow
+        expr: (sum(rate(hookguard_forwarder_deliveries_total{outcome="success"}[10m])) / clamp_min(sum(rate(hookguard_forwarder_deliveries_total[10m])), 0.001)) < 0.95
+        for: 15m
+        labels:
+          severity: warning
+          service: forwarder
+        annotations:
+          summary: "Forwarder delivery success rate is below SLO guardrail"
+          description: "Success share over 10m dropped below 95% for 15m. Inspect downstream target failures, retries, and backlog pressure."
+
+      - alert: HookGuardForwarderDeliveryLatencyP99High
+        expr: histogram_quantile(0.99, sum by (le) (rate(hookguard_forwarder_forward_duration_seconds_bucket[10m]))) > 5
+        for: 10m
+        labels:
+          severity: warning
+          service: forwarder
+        annotations:
+          summary: "Forwarder p99 delivery latency is elevated"
+          description: "P99 forward latency exceeded 5 seconds for 10m. Check downstream responsiveness and outbound concurrency saturation."
+
+      - alert: HookGuardForwarderQueueLagHigh
+        expr: hookguard_forwarder_group_lag > 5000
+        for: 15m
+        labels:
+          severity: warning
+          service: forwarder
+        annotations:
+          summary: "Forwarder stream lag is persistently high"
+          description: "Forwarder lag stayed above 5000 for 15m. Scale workers or reduce ingress pressure."
+
+      - alert: HookGuardDeliveryErrorBudgetBurnFast
+        expr: ((1 - (sum(rate(hookguard_forwarder_deliveries_total{outcome="success"}[5m])) / clamp_min(sum(rate(hookguard_forwarder_deliveries_total[5m])), 0.001))) / (1 - 0.995)) > 10
+        for: 15m
+        labels:
+          severity: critical
+          service: forwarder
+        annotations:
+          summary: "Delivery SLO error budget is burning too fast"
+          description: "5m error budget burn rate is above 10x of 99.5% delivery SLO."
+
+      - alert: HookGuardDeliveryErrorBudgetBurnSlow
+        expr: ((1 - (sum(rate(hookguard_forwarder_deliveries_total{outcome="success"}[30m])) / clamp_min(sum(rate(hookguard_forwarder_deliveries_total[30m])), 0.001))) / (1 - 0.995)) > 2
+        for: 2h
+        labels:
+          severity: warning
+          service: forwarder
+        annotations:
+          summary: "Delivery SLO error budget burn is elevated"
+          description: "30m error budget burn rate is above 2x of 99.5% delivery SLO."

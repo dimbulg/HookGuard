@@ -1,0 +1,47 @@
+{
+  "ci": {
+    "collect": {
+      "numberOfRuns": 1,
+      "startServerCommand": "npm run start -- -p 3100",
+      "startServerReadyPattern": "Ready in",
+      "startServerReadyTimeout": 180000,
+      "puppeteerScript": "./scripts/perf/lighthouse-auth.cjs",
+      "settings": {
+        "preset": "desktop",
+        "chromeFlags": "--headless=new"
+      },
+      "url": [
+        "http://127.0.0.1:3100/",
+        "http://127.0.0.1:3100/endpoints/00000000-0000-0000-0000-000000000011",
+        "http://127.0.0.1:3100/dlq",
+        "http://127.0.0.1:3100/audit"
+      ]
+    },
+    "assert": {
+      "assertions": {
+        "largest-contentful-paint": [
+          "error",
+          {
+            "maxNumericValue": 2500
+          }
+        ],
+        "max-potential-fid": [
+          "error",
+          {
+            "maxNumericValue": 200
+          }
+        ],
+        "cumulative-layout-shift": [
+          "error",
+          {
+            "maxNumericValue": 0.1
+          }
+        ]
+      }
+    },
+    "upload": {
+      "target": "filesystem",
+      "outputDir": ".lighthouseci"
+    }
+  }
+}

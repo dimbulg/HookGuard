@@ -1,0 +1,191 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: hookguard_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hookguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password} # Change in production
+      POSTGRES_DB: ${POSTGRES_DB:-hookguard}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U hookguard -d hookguard" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '1.0'
+
+  redis:
+    image: redis:7-alpine
+    container_name: hookguard_redis
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.5'
+
+  ingress:
+    build:
+      context: ./ingress
+      dockerfile: Dockerfile
+    container_name: hookguard_ingress
+    ports:
+      - "${INGRESS_PORT:-8080}:8080"
+    environment:
+      - REDIS_URL=redis:6379
+      - DATABASE_URL=postgres://${POSTGRES_USER:-hookguard}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-hookguard}?sslmode=disable
+      - PORT=8080
+      - INGRESS_REDIS_WAIT_REPLICAS=${INGRESS_REDIS_WAIT_REPLICAS:-0}
+      - INGRESS_REDIS_WAIT_TIMEOUT_MS=${INGRESS_REDIS_WAIT_TIMEOUT_MS:-1000}
+      - INGRESS_STRICT_REDIS_DURABILITY=${INGRESS_STRICT_REDIS_DURABILITY:-false}
+      - INGRESS_LOCAL_LIMITER_MAX_KEYS=${INGRESS_LOCAL_LIMITER_MAX_KEYS:-200000}
+      - INGRESS_RATE_LIMIT_PER_SLUG_RPS=${INGRESS_RATE_LIMIT_PER_SLUG_RPS:-100}
+      - INGRESS_RATE_LIMIT_PER_IP_RPS=${INGRESS_RATE_LIMIT_PER_IP_RPS:-200}
+      - INGRESS_MAX_PAYLOAD_BYTES=${INGRESS_MAX_PAYLOAD_BYTES:-2097152}
+      - INGRESS_ENDPOINT_POLICY_FAIL_OPEN=${INGRESS_ENDPOINT_POLICY_FAIL_OPEN:-false}
+      - INGRESS_ENDPOINT_POLICY_CACHE_TTL_MS=${INGRESS_ENDPOINT_POLICY_CACHE_TTL_MS:-1000}
+      - INGRESS_ENDPOINT_POLICY_CACHE_MAX_ENTRIES=${INGRESS_ENDPOINT_POLICY_CACHE_MAX_ENTRIES:-200000}
+      - INGRESS_ENDPOINT_POLICY_LOOKUP_TIMEOUT_MS=${INGRESS_ENDPOINT_POLICY_LOOKUP_TIMEOUT_MS:-500}
+      - INGRESS_RECOVERY_ENABLED=${INGRESS_RECOVERY_ENABLED:-true}
+      - INGRESS_RECOVERY_INTERVAL_SEC=${INGRESS_RECOVERY_INTERVAL_SEC:-30}
+      - INGRESS_RECOVERY_MIN_AGE_SEC=${INGRESS_RECOVERY_MIN_AGE_SEC:-60}
+      - INGRESS_RECOVERY_SCAN_LIMIT=${INGRESS_RECOVERY_SCAN_LIMIT:-500}
+      - INGRESS_RECOVERY_QUERY_TIMEOUT_MS=${INGRESS_RECOVERY_QUERY_TIMEOUT_MS:-2000}
+      - INGRESS_RECOVERY_DEDUPE_TTL_SEC=${INGRESS_RECOVERY_DEDUPE_TTL_SEC:-300}
+      - "HOOKGUARD_ENCRYPTION_KEY=${HOOKGUARD_ENCRYPTION_KEY:?HOOKGUARD_ENCRYPTION_KEY must be set. Generate one with: openssl rand -base64 32}"
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/readyz" ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '1.0'
+
+  forwarder:
+    build:
+      context: ./forwarder
+      dockerfile: Dockerfile
+    container_name: hookguard_forwarder
+    environment:
+      - REDIS_URL=redis:6379
+      - DATABASE_URL=postgres://${POSTGRES_USER:-hookguard}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-hookguard}?sslmode=disable
+      - CONSUMER_ID=worker-1
+      - FORWARDER_ENDPOINT_RPS=${FORWARDER_ENDPOINT_RPS:-50}
+      - FORWARDER_MAX_RETRIES=${FORWARDER_MAX_RETRIES:-5}
+      - FORWARDER_RETRY_BASE_DELAY_SEC=${FORWARDER_RETRY_BASE_DELAY_SEC:-30}
+      - FORWARDER_ENDPOINT_MAX_INFLIGHT=${FORWARDER_ENDPOINT_MAX_INFLIGHT:-10}
+      - FORWARDER_SSRF_ALLOWLIST_HOSTS=${FORWARDER_SSRF_ALLOWLIST_HOSTS:-}
+      - FORWARDER_STREAM_CONCURRENCY=${FORWARDER_STREAM_CONCURRENCY:-32}
+      - FORWARDER_STREAM_RETENTION_SEC=${FORWARDER_STREAM_RETENTION_SEC:-86400}
+      - FORWARDER_STREAM_TRIM_INTERVAL_SEC=${FORWARDER_STREAM_TRIM_INTERVAL_SEC:-30}
+      - FORWARDER_STREAM_TRIM_MAX_PER_CYCLE=${FORWARDER_STREAM_TRIM_MAX_PER_CYCLE:-5000}
+      - FORWARDER_STREAM_TRIM_REDIS_TIMEOUT_MS=${FORWARDER_STREAM_TRIM_REDIS_TIMEOUT_MS:-3000}
+      - FORWARDER_LOCAL_LIMITER_MAX_KEYS=${FORWARDER_LOCAL_LIMITER_MAX_KEYS:-200000}
+      - "HOOKGUARD_ENCRYPTION_KEY=${HOOKGUARD_ENCRYPTION_KEY:?HOOKGUARD_ENCRYPTION_KEY must be set. Generate one with: openssl rand -base64 32}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9090/readyz" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '1.0'
+
+  management:
+    build:
+      context: ./management
+      dockerfile: Dockerfile
+    container_name: hookguard_management
+    ports:
+      - "${MANAGEMENT_PORT:-3000}:3000"
+    environment:
+      - REDIS_URL=redis:6379
+      - DATABASE_URL=postgres://${POSTGRES_USER:-hookguard}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-hookguard}?sslmode=disable
+      - "HOOKGUARD_API_KEY=${HOOKGUARD_API_KEY:-}"
+      - "HOOKGUARD_READONLY_API_KEY=${HOOKGUARD_READONLY_API_KEY:-}"
+      - "HOOKGUARD_AUTH_KEYS_JSON=${HOOKGUARD_AUTH_KEYS_JSON:-}"
+      - "HOOKGUARD_DEFAULT_ORGANIZATION_ID=${HOOKGUARD_DEFAULT_ORGANIZATION_ID:-}"
+      - "HOOKGUARD_SESSION_SECRET=${HOOKGUARD_SESSION_SECRET:-}"
+      - "MANAGEMENT_SSRF_ALLOWLIST_HOSTS=${MANAGEMENT_SSRF_ALLOWLIST_HOSTS:-}"
+      - "XAI_API_KEY=${XAI_API_KEY:-}"
+      - "XAI_MODEL=${XAI_MODEL:-}"
+      - "XAI_API_BASE_URL=${XAI_API_BASE_URL:-}"
+      - "HOOKGUARD_ENCRYPTION_KEY=${HOOKGUARD_ENCRYPTION_KEY:?HOOKGUARD_ENCRYPTION_KEY must be set. Generate one with: openssl rand -base64 32}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD-SHELL", "wget --no-verbose --tries=1 --spider \"http://$(hostname -i):3000/api/readyz\" || exit 1" ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '1.0'
+
+  cron:
+    build:
+      context: ./cron
+      dockerfile: Dockerfile
+    container_name: hookguard_cron
+    environment:
+      - DATABASE_URL=postgres://${POSTGRES_USER:-hookguard}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-hookguard}?sslmode=disable
+      - HOOKGUARD_RETENTION_DAYS=${HOOKGUARD_RETENTION_DAYS:-7}
+      - HOOKGUARD_AUDIT_RETENTION_DAYS=${HOOKGUARD_AUDIT_RETENTION_DAYS:-180}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD-SHELL", "pgrep crond || exit 1" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.25'
+
+volumes:
+  postgres_data:
+  redis_data:

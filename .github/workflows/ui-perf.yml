@@ -1,0 +1,92 @@
+name: UI Perf & E2E
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ui-quality:
+    name: UI E2E + Perf Budgets
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: perf
+          POSTGRES_PASSWORD: perf
+          POSTGRES_DB: hookguard
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U perf -d hookguard"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install management dependencies
+        working-directory: management
+        run: npm ci
+
+      - name: Install Playwright browser
+        working-directory: management
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E (with axe checks)
+        working-directory: management
+        env:
+          DATABASE_URL: postgres://perf:perf@127.0.0.1:5432/hookguard
+          HOOKGUARD_API_KEY: e2e-admin-key
+          HOOKGUARD_SESSION_SECRET: e2e-session-secret
+          NEXT_PUBLIC_INGRESS_URL: http://127.0.0.1:8080
+        run: npm run test:e2e
+
+      - name: Build management app
+        working-directory: management
+        env:
+          DATABASE_URL: postgres://perf:perf@127.0.0.1:5432/hookguard
+          HOOKGUARD_API_KEY: perf-admin-key
+          HOOKGUARD_SESSION_SECRET: perf-session-secret
+        run: npm run build
+
+      - name: Check bundle budget
+        working-directory: management
+        env:
+          PERF_MAIN_ROUTE_GZIP_BUDGET_BYTES: '184320'
+        run: npm run perf:bundle
+
+      - name: Run Lighthouse budgets
+        working-directory: management
+        env:
+          DATABASE_URL: postgres://perf:perf@127.0.0.1:5432/hookguard
+          HOOKGUARD_API_KEY: perf-admin-key
+          HOOKGUARD_SESSION_SECRET: perf-session-secret
+          LHCI_BASE_URL: http://127.0.0.1:3100
+        run: npm run perf:ci
+
+      - name: Upload Playwright HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: management/playwright-report
+          if-no-files-found: ignore
+
+      - name: Upload Lighthouse artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lighthouseci-report
+          path: management/.lighthouseci
+          if-no-files-found: ignore

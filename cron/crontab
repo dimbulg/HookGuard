@@ -1,0 +1,1 @@
+0 */6 * * * sh -c 'echo "[$(date)] Running cleanup..."; /app/cron-cleanup; CODE=$?; if [ $CODE -ne 0 ]; then echo "[$(date)] ERROR: cleanup failed with exit code $CODE"; else echo "[$(date)] Cleanup complete."; fi' >> /proc/1/fd/1 2>> /proc/1/fd/2

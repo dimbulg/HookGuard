@@ -1,0 +1,2 @@
+# Optional allowlist patterns for non-English text exceptions.
+# Keep empty by default.

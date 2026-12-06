@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a bug in HookGuard (ingress, forwarder, cron, management UI/API, SDK, or MCP server)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For security vulnerabilities, please use **Security -> Advisories -> Report a vulnerability** instead of opening a public issue.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - ingress (Go)
+        - forwarder (Go)
+        - cron (Go)
+        - management (Next.js UI/API)
+        - mcp (@hookguard/mcp-server)
+        - sdk/typescript (@hugart/hookguard-client)
+        - Docker Compose / scripts
+        - Documentation / OpenAPI
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the bug and expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start HookGuard via `./scripts/dev/quickstart.sh`
+        2. Send request / run command ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        - OS / Arch:
+        - HookGuard version / commit:
+        - Go / Node / Docker version:
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant redacted logs
+      description: Please redact any API keys, HMAC secrets, or sensitive webhook payloads.
+      render: text

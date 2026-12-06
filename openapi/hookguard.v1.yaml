@@ -1,0 +1,1506 @@
+openapi: 3.1.0
+info:
+  title: HookGuard Management and Ingress API
+  version: 1.0.0
+  x-logo:
+    url: ../assets/hookguard-logo.png
+    altText: HookGuard logo
+  description: |
+    Stable additive API contract for HookGuard.
+    Authenticated management endpoints support Bearer API key and session cookie auth.
+servers:
+  - url: http://localhost:3000
+    description: Management API (local)
+  - url: http://localhost:8080
+    description: Ingress API (local)
+tags:
+  - name: Ingress
+  - name: Auth
+  - name: Endpoints
+  - name: Events
+  - name: Deliveries
+  - name: DLQ
+  - name: Dashboard
+  - name: Audit
+paths:
+  /i/{slug}:
+    post:
+      tags: [Ingress]
+      summary: Accept inbound webhook for endpoint slug
+      operationId: ingestWebhook
+      parameters:
+        - in: path
+          name: slug
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '202':
+          description: Accepted for asynchronous delivery
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IngestAccepted'
+        '400':
+          description: Invalid endpoint slug or malformed request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid signature for protected endpoint
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Source IP forbidden by endpoint policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Endpoint not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: Endpoint inactive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: Content type rejected by endpoint policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit or backlog pressure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Dependency unavailable (queue or policy lookup)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Login with API key and receive session cookie
+      operationId: login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [key]
+              properties:
+                key:
+                  type: string
+      responses:
+        '200':
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthIdentity'
+        '400':
+          description: Invalid request body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Invalid key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Login rate limited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/auth/check:
+    get:
+      tags: [Auth]
+      summary: Check current authentication identity
+      operationId: authCheck
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Authenticated identity
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthIdentity'
+        '401':
+          description: Not authenticated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  authenticated:
+                    type: boolean
+                    const: false
+
+  /api/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Logout current session
+      operationId: logout
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Logged out
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+
+  /api/endpoints:
+    get:
+      tags: [Endpoints]
+      summary: List endpoints in caller scope
+      operationId: listEndpoints
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Endpoint list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Endpoint'
+    post:
+      tags: [Endpoints]
+      summary: Create endpoint
+      operationId: createEndpoint
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_url]
+              properties:
+                target_url:
+                  type: string
+                  format: uri
+                fanout_target_urls:
+                  oneOf:
+                    - type: string
+                    - type: array
+                      items:
+                        type: string
+                        format: uri
+                ingress_hmac_secret:
+                  type: string
+                ingress_signature_header:
+                  type: string
+                ingress_ip_allowlist:
+                  oneOf:
+                    - type: string
+                    - type: array
+                      items:
+                        type: string
+                ingress_content_type_allowlist:
+                  oneOf:
+                    - type: string
+                    - type: array
+                      items:
+                        type: string
+                ingress_method_allowlist:
+                  oneOf:
+                    - type: string
+                    - type: array
+                      items:
+                        type: string
+                ingress_max_payload_bytes:
+                  type: integer
+                  minimum: 256
+                  maximum: 10485760
+                ingress_rate_limit_rps:
+                  type: integer
+                  minimum: 0
+                  maximum: 100000
+                delivery_circuit_breaker_threshold:
+                  type: integer
+                  minimum: 0
+                  maximum: 10000
+                delivery_circuit_breaker_open_seconds:
+                  type: integer
+                  minimum: 1
+                  maximum: 86400
+      responses:
+        '200':
+          description: Endpoint created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Endpoint'
+        '400':
+          description: Validation failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Permission denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/endpoints/{id}/events:
+    get:
+      tags: [Events]
+      summary: List events for endpoint (cursor pagination)
+      operationId: listEndpointEvents
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EndpointID'
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+        - in: query
+          name: cursor_created_at
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: cursor_event_id
+          schema:
+            type: string
+            format: uuid
+        - in: query
+          name: from
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: to
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [all, failed, pending, successful, manual]
+        - in: query
+          name: search
+          schema:
+            type: string
+        - in: query
+          name: include_payload_preview
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Events page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventListResponse'
+  /api/endpoints/{id}/hmac/rotate:
+    post:
+      tags: [Endpoints]
+      summary: Rotate endpoint HMAC secret with optional grace window
+      operationId: rotateEndpointHMACSecret
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EndpointID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [new_ingress_hmac_secret]
+              properties:
+                new_ingress_hmac_secret:
+                  type: string
+                  minLength: 1
+                  maxLength: 512
+                grace_period_seconds:
+                  type: integer
+                  minimum: 0
+                  maximum: 604800
+                ingress_signature_header:
+                  type: string
+      responses:
+        '200':
+          description: Endpoint updated with rotated HMAC secret
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Endpoint'
+        '400':
+          description: Validation failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Permission denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Endpoint not found in caller scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '400':
+          description: Invalid query
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/endpoints/{id}/test-delivery:
+    post:
+      tags: [Endpoints]
+      summary: Queue synthetic test delivery for endpoint
+      operationId: createTestDelivery
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EndpointID'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                http_method:
+                  type: string
+                  enum: [POST, PUT, PATCH]
+                payload:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '202':
+          description: Test event queued or persisted pending recovery
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueuedDeliveryResponse'
+        '400':
+          description: Validation failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorCode'
+        '409':
+          description: Endpoint inactive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/events/{id}/details:
+    get:
+      tags: [Events]
+      summary: Event detail with delivery attempts and payload metadata
+      operationId: getEventDetails
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EventID'
+        - in: query
+          name: preview_bytes
+          schema:
+            type: integer
+            minimum: 256
+            maximum: 65536
+      responses:
+        '200':
+          description: Event detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventDetails'
+        '404':
+          description: Event not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/events/{id}/preview:
+    get:
+      tags: [Events]
+      summary: Safe payload preview
+      operationId: previewEventPayload
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EventID'
+        - in: query
+          name: max_bytes
+          schema:
+            type: integer
+            minimum: 256
+            maximum: 262144
+      responses:
+        '200':
+          description: Payload preview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventPayloadPreview'
+        '410':
+          description: Payload not retained
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/events/{id}/payload:
+    get:
+      tags: [Events]
+      summary: Download full payload bytes
+      operationId: downloadEventPayload
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EventID'
+      responses:
+        '200':
+          description: Binary payload stream
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '410':
+          description: Payload not retained
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/deliveries/{id}/replay:
+    post:
+      tags: [Deliveries]
+      summary: Replay one delivery through queue path
+      operationId: replayDelivery
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/DeliveryID'
+      responses:
+        '202':
+          description: Replay queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueuedDeliveryResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorCode'
+        '404':
+          description: Source delivery not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Admission throttled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorCode'
+
+  /api/v1/deliveries/replay-bulk:
+    post:
+      tags: [Deliveries]
+      summary: Replay many deliveries (bounded concurrency)
+      operationId: replayDeliveriesBulk
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [delivery_ids]
+              properties:
+                delivery_ids:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                    format: uuid
+      responses:
+        '202':
+          description: All replay requests queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayBulkResponse'
+        '207':
+          description: Partial success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayBulkResponse'
+        '400':
+          description: Validation failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayBulkResponse'
+        '429':
+          description: Rate limited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayBulkResponse'
+
+  /api/dlq:
+    get:
+      tags: [DLQ]
+      summary: List DLQ entries (cursor pagination)
+      operationId: listDlqItems
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+        - in: query
+          name: cursor
+          schema:
+            type: string
+            pattern: '^\\d+-\\d+$'
+        - in: query
+          name: reason
+          schema:
+            type: string
+        - in: query
+          name: endpoint
+          schema:
+            type: string
+        - in: query
+          name: from
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: to
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: replayable_only
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: DLQ page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DLQListResponse'
+
+  /api/dashboard/summary:
+    get:
+      tags: [Dashboard]
+      summary: Load dashboard metrics for current scope
+      operationId: getDashboardSummary
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - in: query
+          name: window_minutes
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1440
+      responses:
+        '200':
+          description: Summary values
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DashboardSummary'
+
+  /api/audit:
+    get:
+      tags: [Audit]
+      summary: List management audit entries (cursor pagination)
+      operationId: listAuditEvents
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+        - in: query
+          name: action
+          schema:
+            type: string
+        - in: query
+          name: resource_type
+          schema:
+            type: string
+        - in: query
+          name: outcome
+          schema:
+            type: string
+            enum: [success, denied, error]
+        - in: query
+          name: cursor_created_at
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: cursor_id
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        '200':
+          description: Audit page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditListResponse'
+
+  /api/v1/deliveries/{id}:
+    get:
+      tags: [Deliveries]
+      summary: Inspect a single delivery attempt and parent event summary
+      operationId: getDeliveryDetails
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/DeliveryID'
+        - in: query
+          name: preview_bytes
+          schema:
+            type: integer
+            minimum: 256
+            maximum: 65536
+      responses:
+        '200':
+          description: Delivery attempt details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeliveryDetails'
+        '400':
+          description: Invalid delivery ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Delivery not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/dlq/diagnose:
+    get:
+      tags: [DLQ]
+      summary: Check whether optional xAI Grok DLQ diagnostics is enabled
+      operationId: getDlqDiagnosticsStatus
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        '200':
+          description: AI diagnostics capability status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DlqDiagnosticsStatus'
+    post:
+      tags: [DLQ]
+      summary: Run optional redacted DLQ root-cause triage via xAI Grok API
+      operationId: diagnoseDlqDelivery
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiagnoseDlqRequest'
+      responses:
+        '200':
+          description: Structured root-cause diagnosis with redaction summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DlqDiagnosisResponse'
+        '400':
+          description: Invalid request parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Delivery or event not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: AI diagnostics disabled (XAI_API_KEY not configured)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorCode'
+
+  /api/healthz:
+    get:
+      tags: [Dashboard]
+      summary: Management health probe
+      operationId: managementHealth
+      responses:
+        '200':
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+
+  /api/readyz:
+    get:
+      tags: [Dashboard]
+      summary: Management readiness probe
+      operationId: managementReadiness
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: APIKey
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: hookguard_token
+  parameters:
+    EndpointID:
+      in: path
+      name: id
+      required: true
+      schema:
+        type: string
+        format: uuid
+    EventID:
+      in: path
+      name: id
+      required: true
+      schema:
+        type: string
+        format: uuid
+    DeliveryID:
+      in: path
+      name: id
+      required: true
+      schema:
+        type: string
+        format: uuid
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+    ErrorCode:
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          properties:
+            code:
+              type: string
+    IngestAccepted:
+      type: object
+      required: [delivery_id]
+      properties:
+        delivery_id:
+          type: string
+          format: uuid
+    AuthIdentity:
+      type: object
+      required: [authenticated, role, permissions, endpoint_slugs, organization_id]
+      properties:
+        authenticated:
+          type: boolean
+          const: true
+        role:
+          type: string
+          enum: [admin, readonly]
+        permissions:
+          type: array
+          items:
+            type: string
+        endpoint_slugs:
+          type: array
+          items:
+            type: string
+        organization_id:
+          type: string
+          format: uuid
+    Endpoint:
+      type: object
+      required:
+        [id, slug, target_url, is_active, created_at, hmac_enabled, ingress_ip_allowlist, ingress_content_type_allowlist, ingress_method_allowlist]
+      properties:
+        id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        target_url:
+          type: string
+          format: uri
+        fanout_target_urls:
+          type: array
+          items:
+            type: string
+            format: uri
+        fanout_target_count:
+          type: integer
+          minimum: 1
+        is_active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        hmac_enabled:
+          type: boolean
+        ingress_hmac_previous_active:
+          type: boolean
+        ingress_hmac_secret_previous_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        ingress_signature_header:
+          type: string
+          nullable: true
+        ingress_ip_allowlist:
+          type: array
+          items:
+            type: string
+        ingress_content_type_allowlist:
+          type: array
+          items:
+            type: string
+        ingress_method_allowlist:
+          type: array
+          items:
+            type: string
+        ingress_max_payload_bytes:
+          type: integer
+          nullable: true
+        ingress_rate_limit_rps:
+          type: integer
+          nullable: true
+        delivery_circuit_breaker_threshold:
+          type: integer
+          nullable: true
+        delivery_circuit_breaker_open_seconds:
+          type: integer
+          nullable: true
+    DeliverySummary:
+      type: object
+      required: [total, success, failed, pending, manual]
+      properties:
+        total:
+          type: integer
+        success:
+          type: integer
+        failed:
+          type: integer
+        pending:
+          type: integer
+        manual:
+          type: integer
+        last_status:
+          type: string
+          nullable: true
+        last_response_status_code:
+          type: integer
+          nullable: true
+        last_attempt_at:
+          type: string
+          format: date-time
+          nullable: true
+    EventListItem:
+      type: object
+      required: [id, http_method, payload_size_bytes, created_at, has_payload, delivery_summary]
+      properties:
+        id:
+          type: string
+          format: uuid
+        http_method:
+          type: string
+        payload_size_bytes:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        has_payload:
+          type: boolean
+        payload_text:
+          type: string
+          nullable: true
+        payload_encoding:
+          type: string
+          enum: [utf8, base64, unavailable]
+        payload_truncated:
+          type: boolean
+        payload_preview_bytes:
+          type: integer
+        delivery_summary:
+          $ref: '#/components/schemas/DeliverySummary'
+    Cursor:
+      type: object
+      required: [cursor_created_at, cursor_event_id]
+      properties:
+        cursor_created_at:
+          type: string
+          format: date-time
+        cursor_event_id:
+          type: string
+          format: uuid
+    EventListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EventListItem'
+        next_cursor:
+          $ref: '#/components/schemas/Cursor'
+    DeliveryAttempt:
+      type: object
+      required: [id, status, is_manual, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        target_id:
+          type: string
+          format: uuid
+          nullable: true
+        target_url:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [PENDING, SUCCESS, FAILED, PENDING_RETRY, RETRY_IN_PROGRESS]
+        response_status_code:
+          type: integer
+          nullable: true
+        response_time_ms:
+          type: integer
+          nullable: true
+        response_body:
+          type: string
+          nullable: true
+        is_manual:
+          type: boolean
+        retry_count:
+          type: integer
+        next_retry_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+    EventPayloadPreviewNested:
+      type: object
+      required: [payloadText, payloadEncoding, payloadTruncated, payloadPreviewBytes]
+      properties:
+        payloadText:
+          type: string
+          nullable: true
+        payloadEncoding:
+          type: string
+          enum: [utf8, base64, unavailable]
+        payloadTruncated:
+          type: boolean
+        payloadPreviewBytes:
+          type: integer
+    EventDetails:
+      type: object
+      required:
+        [id, endpoint_id, endpoint_slug, endpoint_target_url, http_method, headers, query_params, payload_size_bytes, payload_retained, payload_encrypted, payload_preview_permission_required, payload_download_url, created_at, deliveries]
+      properties:
+        id:
+          type: string
+          format: uuid
+        endpoint_id:
+          type: string
+          format: uuid
+        endpoint_slug:
+          type: string
+        endpoint_target_url:
+          type: string
+          format: uri
+        http_method:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+        query_params:
+          type: object
+          additionalProperties: true
+        payload_size_bytes:
+          type: integer
+        payload_retained:
+          type: boolean
+        payload_encrypted:
+          type: boolean
+        payload_preview:
+          oneOf:
+            - $ref: '#/components/schemas/EventPayloadPreviewNested'
+            - type: 'null'
+        payload_preview_permission_required:
+          type: boolean
+        payload_download_url:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        deliveries:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeliveryAttempt'
+    EventPayloadPreview:
+      type: object
+      required: [event_id, payload_size_bytes, max_bytes, payload_encoding, payload_truncated, payload_preview_bytes, download_url]
+      properties:
+        event_id:
+          type: string
+          format: uuid
+        payload_size_bytes:
+          type: integer
+        max_bytes:
+          type: integer
+        payload_text:
+          type: string
+          nullable: true
+        payload_encoding:
+          type: string
+          enum: [utf8, base64, unavailable]
+        payload_truncated:
+          type: boolean
+        payload_preview_bytes:
+          type: integer
+        content_type:
+          type: string
+          nullable: true
+        download_url:
+          type: string
+    QueuedDeliveryResponse:
+      type: object
+      required: [message, delivery_id, status]
+      properties:
+        message:
+          type: string
+        delivery_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [QUEUED, PERSISTED_PENDING_RECOVERY]
+        event_id:
+          type: string
+          format: uuid
+    ReplayBulkItem:
+      type: object
+      required: [delivery_id, status, replay_delivery_id, code, error]
+      properties:
+        delivery_id:
+          type: string
+          format: uuid
+        status:
+          type: integer
+        replay_delivery_id:
+          type: string
+          format: uuid
+          nullable: true
+        code:
+          type: string
+          nullable: true
+        error:
+          type: string
+          nullable: true
+    ReplayBulkResponse:
+      type: object
+      required: [message, requested_count, queued_count, failed_count, results]
+      properties:
+        message:
+          type: string
+        requested_count:
+          type: integer
+        queued_count:
+          type: integer
+        failed_count:
+          type: integer
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReplayBulkItem'
+    DLQItem:
+      type: object
+      required: [stream_id, reason, replayable]
+      properties:
+        stream_id:
+          type: string
+        failed_at:
+          type: string
+          format: date-time
+          nullable: true
+        reason:
+          type: string
+        error:
+          type: string
+          nullable: true
+        source_stream:
+          type: string
+          nullable: true
+        source_consumer:
+          type: string
+          nullable: true
+        message_id:
+          type: string
+          nullable: true
+        target_url:
+          type: string
+          nullable: true
+        slug:
+          type: string
+          nullable: true
+        delivery_id:
+          type: string
+          format: uuid
+          nullable: true
+        event_id:
+          type: string
+          format: uuid
+          nullable: true
+        replayable:
+          type: boolean
+    DLQListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DLQItem'
+        next_cursor:
+          type: string
+          nullable: true
+    DashboardTopFailedEndpoint:
+      type: object
+      required: [slug, failed_deliveries, last_failed_at]
+      properties:
+        slug:
+          type: string
+        failed_deliveries:
+          type: integer
+        last_failed_at:
+          type: string
+          format: date-time
+          nullable: true
+    DashboardSummary:
+      type: object
+      required:
+        [window_minutes, deliveries_total, deliveries_success, deliveries_failed, deliveries_retrying, success_rate_percent, top_failed_endpoints]
+      properties:
+        window_minutes:
+          type: integer
+        deliveries_total:
+          type: integer
+        deliveries_success:
+          type: integer
+        deliveries_failed:
+          type: integer
+        deliveries_retrying:
+          type: integer
+        success_rate_percent:
+          type: number
+        latency_p95_ms:
+          type: integer
+          nullable: true
+        latency_p99_ms:
+          type: integer
+          nullable: true
+        queue_lag:
+          type: integer
+          nullable: true
+        queue_pending:
+          type: integer
+          nullable: true
+        retry_queue_depth:
+          type: integer
+          nullable: true
+        dlq_depth:
+          type: integer
+          nullable: true
+        top_failed_endpoints:
+          type: array
+          items:
+            $ref: '#/components/schemas/DashboardTopFailedEndpoint'
+    AuditCursor:
+      type: object
+      required: [cursor_created_at, cursor_id]
+      properties:
+        cursor_created_at:
+          type: string
+          format: date-time
+        cursor_id:
+          type: string
+    AuditLogItem:
+      type: object
+      required: [id, created_at, action, resource_type, outcome]
+      properties:
+        id:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        actor_key_id:
+          type: string
+          nullable: true
+        actor_role:
+          type: string
+          enum: [admin, readonly]
+          nullable: true
+        action:
+          type: string
+        resource_type:
+          type: string
+        resource_id:
+          type: string
+          nullable: true
+        outcome:
+          type: string
+          enum: [success, denied, error]
+        metadata:
+          type: object
+          additionalProperties: true
+          nullable: true
+    AuditListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditLogItem'
+        next_cursor:
+          oneOf:
+            - $ref: '#/components/schemas/AuditCursor'
+            - type: 'null'
+    DeliveryDetails:
+      type: object
+      required: [id, event_id, endpoint_id, endpoint_slug, target_url, status, is_manual, retry_count, created_at, event]
+      properties:
+        id:
+          type: string
+          format: uuid
+        event_id:
+          type: string
+          format: uuid
+        endpoint_id:
+          type: string
+          format: uuid
+        endpoint_slug:
+          type: string
+        endpoint_active:
+          type: boolean
+        target_id:
+          type: string
+          nullable: true
+        target_url:
+          type: string
+        status:
+          type: string
+        response_status_code:
+          type: integer
+          nullable: true
+        response_time_ms:
+          type: integer
+          nullable: true
+        response_body:
+          type: string
+          nullable: true
+        is_manual:
+          type: boolean
+        retry_count:
+          type: integer
+        next_retry_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        event:
+          type: object
+          additionalProperties: true
+    DlqDiagnosticsStatus:
+      type: object
+      required: [enabled, provider, model]
+      properties:
+        enabled:
+          type: boolean
+        provider:
+          type: string
+          enum: [xai]
+        model:
+          type: string
+          nullable: true
+    DiagnoseDlqRequest:
+      type: object
+      properties:
+        delivery_id:
+          type: string
+          format: uuid
+        event_id:
+          type: string
+          format: uuid
+        dlq_reason:
+          type: string
+        dlq_error:
+          type: string
+    DlqDiagnosisResponse:
+      type: object
+      required: [provider, model, event_id, endpoint_slug, diagnosis, redaction]
+      properties:
+        provider:
+          type: string
+          enum: [xai]
+        model:
+          type: string
+        delivery_id:
+          type: string
+          nullable: true
+        event_id:
+          type: string
+        endpoint_slug:
+          type: string
+        diagnosis:
+          type: object
+          required: [category, severity, summary, root_cause, safe_to_replay, replay_guidance, remediation_steps]
+          properties:
+            category:
+              type: string
+            severity:
+              type: string
+              enum: [low, medium, high, critical]
+            summary:
+              type: string
+            root_cause:
+              type: string
+            safe_to_replay:
+              type: boolean
+            replay_guidance:
+              type: string
+            remediation_steps:
+              type: array
+              items:
+                type: string
+        redaction:
+          type: object
+          additionalProperties: true

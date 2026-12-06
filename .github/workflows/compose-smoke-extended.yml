@@ -1,0 +1,42 @@
+name: Compose Smoke Extended
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compose-smoke-extended:
+    name: Compose Smoke Extended
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run compose smoke scenarios (extended)
+        env:
+          SMOKE_MODE: extended
+          REPORT_PATH: artifacts/compose-smoke-extended.json
+        run: ./scripts/ci/compose_smoke.sh
+
+      - name: Upload compose smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hookguard-compose-smoke-extended-report
+          path: artifacts/compose-smoke-extended.json
+          if-no-files-found: ignore
+
+      - name: Capture compose logs on failure
+        if: failure()
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.smoke.yml logs --no-color > compose-smoke-extended.log || true
+
+      - name: Upload compose logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hookguard-compose-smoke-extended-logs
+          path: compose-smoke-extended.log
+          if-no-files-found: ignore

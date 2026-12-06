@@ -1,0 +1,22 @@
+{
+  "id": "evt___EVENT_ID__",
+  "type": "__EVENT_TYPE__",
+  "created": "__TIMESTAMP_ISO__",
+  "source": "grok-build.agent",
+  "data": {
+    "run_id": "run___EVENT_ID__",
+    "workflow": "dlq-incident-triage",
+    "model": "grok-3-mini",
+    "status": "completed",
+    "summary": "Diagnosed upstream 503 burst and verified target health before replay",
+    "metrics": {
+      "duration_ms": 1420,
+      "tool_calls": 3,
+      "tokens_used": 612
+    },
+    "artifacts": {
+      "safe_to_replay": true,
+      "endpoint_slug": "payments-live"
+    }
+  }
+}

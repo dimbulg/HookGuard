@@ -1,0 +1,119 @@
+name: UI Live Fanout Smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ui-live-fanout:
+    name: UI Live Fanout E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare compose env
+        run: |
+          cat > .ui-live.env <<'ENV'
+          HOOKGUARD_ENCRYPTION_KEY=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=
+          HOOKGUARD_API_KEY=e2e-admin-key
+          HOOKGUARD_READONLY_API_KEY=
+          HOOKGUARD_AUTH_KEYS_JSON=
+          HOOKGUARD_SESSION_SECRET=e2e-session-secret
+          FORWARDER_MAX_RETRIES=2
+          FORWARDER_RETRY_BASE_DELAY_SEC=2
+          FORWARDER_RETRY_JITTER_PERCENT=0
+          FORWARDER_SSRF_ALLOWLIST_HOSTS=mock-target
+          MANAGEMENT_SSRF_ALLOWLIST_HOSTS=mock-target
+          INGRESS_RATE_LIMIT_PER_SLUG_RPS=0
+          INGRESS_RATE_LIMIT_PER_IP_RPS=0
+          MANAGEMENT_REPLAY_GLOBAL_RPS=1000
+          MANAGEMENT_REPLAY_ENDPOINT_RPS=500
+          MANAGEMENT_ENDPOINT_CREATE_GLOBAL_PER_MINUTE=1000
+          MANAGEMENT_ENDPOINT_CREATE_ACTOR_PER_MINUTE=1000
+          MANAGEMENT_ENDPOINT_TEST_GLOBAL_PER_MINUTE=1000
+          MANAGEMENT_ENDPOINT_TEST_ACTOR_PER_MINUTE=1000
+          MANAGEMENT_ENDPOINT_TEST_MAX_PAYLOAD_BYTES=65536
+          MANAGEMENT_REPLAY_API_GLOBAL_PER_MINUTE=1000
+          MANAGEMENT_REPLAY_API_ACTOR_PER_MINUTE=1000
+          ENV
+
+      - name: Start compose stack
+        run: |
+          docker compose --env-file .ui-live.env -f docker-compose.yml -f docker-compose.smoke.yml up -d --build --remove-orphans postgres redis ingress forwarder mock-target
+
+      - name: Wait for readiness
+        run: |
+          set -euo pipefail
+          wait_http() {
+            local name="$1"
+            local url="$2"
+            local timeout_sec="$3"
+            local started_at now
+            started_at="$(date +%s)"
+            while true; do
+              if curl -fsS "$url" >/dev/null 2>&1; then
+                echo "[ui-live-fanout] ${name} ready"
+                return 0
+              fi
+              now="$(date +%s)"
+              if (( now - started_at >= timeout_sec )); then
+                echo "[ui-live-fanout] timeout waiting for ${name} (${url})" >&2
+                docker compose --env-file .ui-live.env -f docker-compose.yml -f docker-compose.smoke.yml ps >&2 || true
+                return 1
+              fi
+              sleep 1
+            done
+          }
+          wait_http "mock-target" "http://localhost:18080/healthz" 180
+          wait_http "ingress" "http://localhost:8080/readyz" 240
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install management dependencies
+        working-directory: management
+        run: npm ci
+
+      - name: Install Playwright browser
+        working-directory: management
+        run: npx playwright install --with-deps chromium
+
+      - name: Run live fanout Playwright E2E
+        working-directory: management
+        env:
+          DATABASE_URL: postgres://hookguard:password@127.0.0.1:5432/hookguard?sslmode=disable
+          HOOKGUARD_API_KEY: e2e-admin-key
+          HOOKGUARD_SESSION_SECRET: e2e-session-secret
+          MANAGEMENT_SSRF_ALLOWLIST_HOSTS: mock-target
+          NEXT_PUBLIC_INGRESS_URL: http://127.0.0.1:8080
+        run: npm run test:e2e -- --grep "live fanout ui sanity without API mocking"
+
+      - name: Upload Playwright HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-ui-live-fanout
+          path: management/playwright-report
+          if-no-files-found: ignore
+
+      - name: Capture compose logs on failure
+        if: failure()
+        run: |
+          docker compose --env-file .ui-live.env -f docker-compose.yml -f docker-compose.smoke.yml logs --no-color > ui-live-fanout-compose.log || true
+
+      - name: Upload compose logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-live-fanout-compose-logs
+          path: ui-live-fanout-compose.log
+          if-no-files-found: ignore
+
+      - name: Stop compose stack
+        if: always()
+        run: |
+          docker compose --env-file .ui-live.env -f docker-compose.yml -f docker-compose.smoke.yml down -v --remove-orphans

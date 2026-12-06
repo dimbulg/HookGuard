@@ -1,0 +1,24 @@
+{
+  "ref": "refs/heads/main",
+  "before": "0000000000000000000000000000000000000000",
+  "after": "__EVENT_ID__",
+  "repository": {
+    "id": 101,
+    "name": "hookguard-playground",
+    "full_name": "hugart/hookguard-playground",
+    "private": false
+  },
+  "pusher": {
+    "name": "hugart-bot",
+    "email": "bot@example.com"
+  },
+  "head_commit": {
+    "id": "__EVENT_ID__",
+    "message": "Playground push event",
+    "timestamp": "__TIMESTAMP_ISO__",
+    "author": {
+      "name": "HookGuard Bot",
+      "email": "bot@example.com"
+    }
+  }
+}

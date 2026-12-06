@@ -1,0 +1,25 @@
+services:
+  mock-target:
+    build:
+      context: ./docker/mock-target
+      dockerfile: Dockerfile
+    container_name: hookguard_mock_target
+    ports:
+      - "18080:18080"
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:18080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  forwarder:
+    environment:
+      - FORWARDER_MAX_RETRIES=${FORWARDER_MAX_RETRIES:-2}
+      - FORWARDER_RETRY_BASE_DELAY_SEC=${FORWARDER_RETRY_BASE_DELAY_SEC:-2}
+      - FORWARDER_RETRY_JITTER_PERCENT=${FORWARDER_RETRY_JITTER_PERCENT:-0}
+      - FORWARDER_SSRF_ALLOWLIST_HOSTS=${FORWARDER_SSRF_ALLOWLIST_HOSTS:-mock-target}
+
+  management:
+    environment:
+      - MANAGEMENT_SSRF_ALLOWLIST_HOSTS=${MANAGEMENT_SSRF_ALLOWLIST_HOSTS:-mock-target}

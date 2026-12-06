@@ -1,0 +1,124 @@
+name: Quickstart Walkthrough
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quickstart-walkthrough:
+    name: Quickstart + Walkthrough E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare quickstart environment
+        run: |
+          cp .env.example .quickstart.env
+          mkdir -p artifacts
+          cat >> .quickstart.env <<'ENV'
+          FORWARDER_MAX_RETRIES=2
+          FORWARDER_RETRY_BASE_DELAY_SEC=2
+          FORWARDER_RETRY_JITTER_PERCENT=0
+          INGRESS_RATE_LIMIT_PER_SLUG_RPS=0
+          INGRESS_RATE_LIMIT_PER_IP_RPS=0
+          MANAGEMENT_REPLAY_GLOBAL_RPS=1000
+          MANAGEMENT_REPLAY_ENDPOINT_RPS=500
+          MANAGEMENT_ENDPOINT_CREATE_GLOBAL_PER_MINUTE=1000
+          MANAGEMENT_ENDPOINT_CREATE_ACTOR_PER_MINUTE=1000
+          MANAGEMENT_ENDPOINT_TEST_GLOBAL_PER_MINUTE=1000
+          MANAGEMENT_ENDPOINT_TEST_ACTOR_PER_MINUTE=1000
+          MANAGEMENT_REPLAY_API_GLOBAL_PER_MINUTE=1000
+          MANAGEMENT_REPLAY_API_ACTOR_PER_MINUTE=1000
+          MANAGEMENT_REPLAY_BULK_MAX_ITEMS=200
+          MANAGEMENT_REPLAY_BULK_MAX_CONCURRENCY=20
+          ENV
+
+      - name: Run quickstart flow
+        run: ./scripts/dev/quickstart.sh --env-file .quickstart.env 2>&1 | tee artifacts/quickstart.log
+
+      - name: Export strict post-start preflight report
+        if: always()
+        run: ./scripts/config/preflight.sh --env-file .quickstart.env --strict --expect-services-up --format json > artifacts/preflight-post-start.json || true
+
+      - name: Run E2E walkthrough flow
+        run: |
+          set -euo pipefail
+          admin_key="$(awk -F= '/^[[:space:]]*HOOKGUARD_API_KEY=/{sub(/^[[:space:]]*HOOKGUARD_API_KEY=/,""); print; exit}' .quickstart.env)"
+          if [[ -z "${admin_key}" ]]; then
+            echo "failed to read HOOKGUARD_API_KEY from .quickstart.env" >&2
+            exit 1
+          fi
+          HOOKGUARD_API_KEY="${admin_key}" ./scripts/dev/e2e_walkthrough.sh --report-json artifacts/walkthrough-report.json 2>&1 | tee artifacts/walkthrough.log
+
+      - name: Validate quickstart reports
+        run: ./scripts/ci/validate_quickstart_reports.sh artifacts/preflight-post-start.json artifacts/walkthrough-report.json
+
+      - name: Publish quickstart summary
+        if: always()
+        run: |
+          {
+            echo "### HookGuard Quickstart Walkthrough"
+            echo
+            if [[ -f artifacts/preflight-post-start.json ]]; then
+              preflight_status="$(jq -r '.status // "unknown"' artifacts/preflight-post-start.json)"
+              echo "- Post-start strict preflight: ${preflight_status}"
+            fi
+            if [[ -f artifacts/walkthrough-report.json ]]; then
+              walkthrough_status="$(jq -r '.status // "unknown"' artifacts/walkthrough-report.json)"
+              walkthrough_stage="$(jq -r '.stage // "unknown"' artifacts/walkthrough-report.json)"
+              echo "- Walkthrough status: ${walkthrough_status} (stage: ${walkthrough_stage})"
+            fi
+            if [[ -f artifacts/walkthrough-report.json ]]; then
+              retry_count="$(jq -r '.checks.retry_count_max // "n/a"' artifacts/walkthrough-report.json)"
+              echo "- Retry count max: ${retry_count}"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload quickstart/walkthrough combined artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hookguard-quickstart-walkthrough-logs
+          path: |
+            artifacts/quickstart.log
+            artifacts/walkthrough.log
+            artifacts/preflight-post-start.json
+            artifacts/walkthrough-report.json
+          if-no-files-found: ignore
+
+      - name: Upload quickstart preflight report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hookguard-quickstart-preflight-report
+          path: artifacts/preflight-post-start.json
+          if-no-files-found: ignore
+
+      - name: Upload quickstart walkthrough report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hookguard-quickstart-walkthrough-report
+          path: artifacts/walkthrough-report.json
+          if-no-files-found: ignore
+
+      - name: Capture compose logs on failure
+        if: failure()
+        run: |
+          docker compose --env-file .quickstart.env -f docker-compose.yml -f docker-compose.smoke.yml logs --no-color > quickstart-walkthrough-compose.log || true
+
+      - name: Upload compose logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hookguard-quickstart-walkthrough-compose-logs
+          path: quickstart-walkthrough-compose.log
+          if-no-files-found: ignore
+
+      - name: Stop compose stack
+        if: always()
+        run: |
+          docker compose --env-file .quickstart.env -f docker-compose.yml -f docker-compose.smoke.yml down -v --remove-orphans

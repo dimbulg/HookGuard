@@ -1,0 +1,131 @@
+name: Nightly Load Baseline
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  load-baseline:
+    name: Compose Load Baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare load environment
+        run: |
+          cat > .load.env <<'ENV'
+          HOOKGUARD_ENCRYPTION_KEY=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=
+          HOOKGUARD_API_KEY=nightly-load-admin-key
+          HOOKGUARD_READONLY_API_KEY=
+          HOOKGUARD_AUTH_KEYS_JSON=
+          HOOKGUARD_SESSION_SECRET=nightly-load-session-secret
+          FORWARDER_MAX_RETRIES=2
+          FORWARDER_RETRY_BASE_DELAY_SEC=2
+          FORWARDER_RETRY_JITTER_PERCENT=0
+          FORWARDER_SSRF_ALLOWLIST_HOSTS=mock-target
+          MANAGEMENT_SSRF_ALLOWLIST_HOSTS=mock-target
+          INGRESS_RATE_LIMIT_PER_SLUG_RPS=0
+          INGRESS_RATE_LIMIT_PER_IP_RPS=0
+          MANAGEMENT_REPLAY_GLOBAL_RPS=1000
+          MANAGEMENT_REPLAY_ENDPOINT_RPS=500
+          MANAGEMENT_ENDPOINT_CREATE_GLOBAL_PER_MINUTE=1000
+          MANAGEMENT_ENDPOINT_CREATE_ACTOR_PER_MINUTE=1000
+          MANAGEMENT_ENDPOINT_TEST_GLOBAL_PER_MINUTE=1000
+          MANAGEMENT_ENDPOINT_TEST_ACTOR_PER_MINUTE=1000
+          MANAGEMENT_ENDPOINT_TEST_MAX_PAYLOAD_BYTES=65536
+          MANAGEMENT_REPLAY_API_GLOBAL_PER_MINUTE=1000
+          MANAGEMENT_REPLAY_API_ACTOR_PER_MINUTE=1000
+          ENV
+
+      - name: Start compose stack
+        run: docker compose --env-file .load.env -f docker-compose.yml -f docker-compose.smoke.yml up -d --build --remove-orphans
+
+      - name: Wait for readiness
+        run: |
+          set -euo pipefail
+          wait_http() {
+            local name="$1"
+            local url="$2"
+            local timeout_sec="$3"
+            local started_at now
+            started_at="$(date +%s)"
+            while true; do
+              if curl -fsS "$url" >/dev/null 2>&1; then
+                echo "[load-nightly] ${name} ready"
+                return 0
+              fi
+              now="$(date +%s)"
+              if (( now - started_at >= timeout_sec )); then
+                echo "[load-nightly] timeout waiting for ${name} (${url})" >&2
+                docker compose --env-file .load.env -f docker-compose.yml -f docker-compose.smoke.yml ps >&2 || true
+                return 1
+              fi
+              sleep 1
+            done
+          }
+          wait_http "mock-target" "http://localhost:18080/healthz" 180
+          wait_http "ingress" "http://localhost:8080/readyz" 240
+          wait_http "management" "http://localhost:3000/api/readyz" 240
+
+      - name: Run load baseline scenarios
+        env:
+          HOOKGUARD_API_KEY: nightly-load-admin-key
+          MANAGEMENT_URL: http://localhost:3000
+          INGRESS_URL: http://localhost:8080
+          FORWARDER_METRICS_URL: http://localhost:9090/metrics
+          REPORT_PATH: docs/LOAD_BASELINE_REPORT.md
+          RESULTS_PATH: docs/load-results.json
+        run: ./scripts/load/run_scenarios.sh
+
+      - name: Validate load thresholds
+        env:
+          RESULTS_PATH: docs/load-results.json
+          THRESHOLDS_PATH: config/load/thresholds.json
+        run: ./scripts/load/assert_thresholds.sh
+
+      - name: Publish load summary
+        if: always()
+        run: |
+          if [[ ! -f docs/load-results.json ]]; then
+            exit 0
+          fi
+          {
+            echo "### HookGuard Nightly Load Baseline"
+            echo
+            echo "| Scenario | Accepted Ratio | p95 (s) | p99 (s) | Lag | Retry Depth | DLQ Depth |"
+            echo "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+            jq -r '.scenarios[] | "| \(.scenario) | \((.accepted.ratio // 0) | tostring) | \((.latency_seconds.p95 // "n/a") | tostring) | \((.latency_seconds.p99 // "n/a") | tostring) | \((.queue_snapshot.lag // "n/a") | tostring) | \((.queue_snapshot.retry_depth // "n/a") | tostring) | \((.queue_snapshot.dlq_depth // "n/a") | tostring) |"' docs/load-results.json
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload load baseline report
+        uses: actions/upload-artifact@v4
+        with:
+          name: hookguard-load-baseline-report
+          path: docs/LOAD_BASELINE_REPORT.md
+          if-no-files-found: error
+
+      - name: Upload load machine-readable results
+        uses: actions/upload-artifact@v4
+        with:
+          name: hookguard-load-results-json
+          path: docs/load-results.json
+          if-no-files-found: error
+
+      - name: Capture compose logs on failure
+        if: failure()
+        run: docker compose --env-file .load.env -f docker-compose.yml -f docker-compose.smoke.yml logs --no-color > load-nightly-compose.log || true
+
+      - name: Upload compose logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hookguard-load-nightly-compose-logs
+          path: load-nightly-compose.log
+          if-no-files-found: ignore
+
+      - name: Stop compose stack
+        if: always()
+        run: docker compose --env-file .load.env -f docker-compose.yml -f docker-compose.smoke.yml down -v --remove-orphans

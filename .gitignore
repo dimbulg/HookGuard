@@ -1,0 +1,77 @@
+# Compiled Go binaries
+ingress/ingress_bin
+ingress/ingress
+forwarder/forwarder_bin
+forwarder/forwarder
+cron/cron_bin
+cron/cron
+
+# Log files
+*.log
+compose-*.log
+load-nightly-compose.log
+compose-smoke-extended.log
+
+# TypeScript build info
+tsconfig.tsbuildinfo
+**/tsconfig.tsbuildinfo
+sdk/typescript/dist/
+mcp/dist/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Node / npm / bun / pnpm
+node_modules/
+npm-cache/
+npm-logs/
+**/.npm-cache/
+management/.npm-cache/
+*.tgz
+pnpm
+bun.lock
+
+# Next.js
+.next/
+out/
+management/tmp/
+management/playwright-report/
+management/.lighthouseci/
+management/test-results/
+
+# Go temp
+gotmp/
+
+# Duplicate / experimental folders (not part of the main codebase)
+Management Dashboard Redesign/
+frontend-redesign/
+management_locked/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local agent/runtime files
+.env
+.quickstart.env
+.run.env
+.load.env
+*.local.env
+*.override.env
+.agent/
+
+# Local environments and generated files
+.env
+.env.local
+.env.*.local
+.venv/
+.venv-check/
+node_modules/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.DS_Store

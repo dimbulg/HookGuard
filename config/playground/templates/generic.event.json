@@ -1,0 +1,9 @@
+{
+  "id": "evt___EVENT_ID__",
+  "type": "__EVENT_TYPE__",
+  "created": "__TIMESTAMP_ISO__",
+  "source": "hookguard.playground",
+  "data": {
+    "message": "Generic event from HookGuard playground"
+  }
+}
