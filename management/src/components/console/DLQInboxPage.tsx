@@ -373,7 +373,7 @@ export function DLQInboxPage() {
     URL.revokeObjectURL(url);
   };
 
-  const diagnoseWithGrok = async (item: DLQItem) => {
+  const diagnoseEntry = async (item: DLQItem) => {
     if (!item.delivery_id && !item.event_id) {
       return;
     }
@@ -393,6 +393,7 @@ export function DLQInboxPage() {
           event_id: item.event_id ?? undefined,
           dlq_reason: item.reason,
           dlq_error: item.error ?? undefined,
+          mode: "auto",
         }),
       });
       const payload = await response.json().catch(() => ({}));
@@ -400,14 +401,14 @@ export function DLQInboxPage() {
         setDiagnosisError(
           typeof (payload as { error?: unknown }).error === "string"
             ? String((payload as { error: string }).error)
-            : `Grok diagnosis failed (${response.status})`,
+            : `DLQ triage failed (${response.status})`,
         );
         return;
       }
       setActiveDiagnosis(payload as DLQDiagnosisPayload);
     } catch (error) {
       setDiagnosisError(
-        error instanceof Error ? error.message : "Failed to run Grok diagnostics",
+        error instanceof Error ? error.message : "Failed to run DLQ triage",
       );
     } finally {
       setDiagnosingStreamID(null);
@@ -471,7 +472,9 @@ export function DLQInboxPage() {
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-200">
                 <Sparkles className="h-4 w-4" />
-                Grok DLQ Triage ({activeDiagnosis.model})
+                {activeDiagnosis.provider === "heuristic"
+                  ? "Local SRE Triage"
+                  : `AI DLQ Triage (${activeDiagnosis.provider} · ${activeDiagnosis.model})`}
               </span>
               <span className="rounded border border-indigo-300/30 bg-indigo-400/15 px-2 py-0.5 text-xs text-indigo-100">
                 {activeDiagnosis.diagnosis.category}
@@ -654,7 +657,7 @@ export function DLQInboxPage() {
                           )}
                           <button
                             type="button"
-                            onClick={() => diagnoseWithGrok(item)}
+                            onClick={() => diagnoseEntry(item)}
                             disabled={
                               (!item.delivery_id && !item.event_id) ||
                               diagnosingStreamID === item.stream_id
@@ -666,7 +669,7 @@ export function DLQInboxPage() {
                             ) : (
                               <Sparkles className="h-3 w-3" />
                             )}
-                            Diagnose with Grok
+                            Diagnose
                           </button>
                         </div>
                       </td>

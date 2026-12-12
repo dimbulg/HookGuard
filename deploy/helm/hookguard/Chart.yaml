@@ -1,0 +1,15 @@
+apiVersion: v2
+name: hookguard
+description: Self-hosted inbound webhook gateway, durable delivery control plane, and replay engine
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+keywords:
+  - webhooks
+  - gateway
+  - dlq
+  - standard-webhooks
+  - redis-streams
+home: https://github.com/dimbulg/HookGuard
+sources:
+  - https://github.com/dimbulg/HookGuard

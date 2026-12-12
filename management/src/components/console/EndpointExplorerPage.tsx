@@ -6,16 +6,21 @@ import {
   AlertTriangle,
   Check,
   Clock3,
+  Copy,
   Download,
   Loader2,
+  Pencil,
   RefreshCw,
   RotateCcw,
   Search,
   Send,
   Shield,
+  Terminal,
 } from "lucide-react";
 import { ConsoleShell } from "@/components/console/ConsoleShell";
+import { EndpointFormModal } from "@/components/console/EndpointFormModal";
 import { useAuthContext } from "@/components/console/useAuthContext";
+import { buildReplayCurlCommand, getProviderPreset } from "@/lib/providers";
 import type {
   Delivery,
   DeliveryAttemptDiff,
@@ -195,6 +200,8 @@ export function EndpointExplorerPage({ endpointId }: { endpointId: string }) {
   const [rotationSecret, setRotationSecret] = useState("");
   const [rotationGraceSeconds, setRotationGraceSeconds] = useState("900");
   const [rotatingSecret, setRotatingSecret] = useState(false);
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [copiedCurl, setCopiedCurl] = useState(false);
 
   const canReplay = auth.permissions.includes("deliveries:replay");
   const canTriggerTest = auth.permissions.includes("endpoints:write");
@@ -664,12 +671,39 @@ export function EndpointExplorerPage({ endpointId }: { endpointId: string }) {
     return buildAttemptDiff(eventDetails.deliveries);
   }, [eventDetails]);
 
+  const handleCopyAsCurl = async () => {
+    if (!eventDetails) return;
+    const cmd = buildReplayCurlCommand({
+      url: eventDetails.endpoint_target_url,
+      method: eventDetails.http_method,
+      headers: eventDetails.headers,
+      payloadText: previewState?.payload_text ?? eventDetails.payload_preview?.payloadText ?? null,
+    });
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCurl(true);
+      setTimeout(() => setCopiedCurl(false), 1800);
+    } catch {
+      setActionMessage("Copy failed in this browser context.");
+    }
+  };
+
   const rightSlot = (
     <>
+      {canTriggerTest && endpoint ? (
+        <button
+          type="button"
+          onClick={() => setEditModalOpen(true)}
+          className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-2 text-sm text-slate-200 hover:bg-white/[0.08]"
+        >
+          <Pencil className="h-4 w-4" />
+          Edit endpoint
+        </button>
+      ) : null}
       <button
         type="button"
         onClick={() => setReloadToken((current) => current + 1)}
-        className="inline-flex items-center gap-2 rounded-md border border-white/20 bg-white/5 px-3 py-2 text-sm text-slate-200 hover:bg-white/10"
+        className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-2 text-sm text-slate-200 hover:bg-white/[0.08]"
       >
         <RefreshCw className="h-4 w-4" />
         Refresh
@@ -678,7 +712,7 @@ export function EndpointExplorerPage({ endpointId }: { endpointId: string }) {
         type="button"
         onClick={handleTestDelivery}
         disabled={!canTriggerTest || triggeringTest || !endpoint}
-        className="inline-flex items-center gap-2 rounded-md border border-emerald-300/40 bg-emerald-300/15 px-3 py-2 text-sm font-semibold text-emerald-100 hover:bg-emerald-300/20 disabled:cursor-not-allowed disabled:opacity-50"
+        className="inline-flex items-center gap-2 rounded-lg bg-acid-green px-3.5 py-2 text-sm font-semibold text-[#060911] hover:bg-[#d8ff33] disabled:cursor-not-allowed disabled:opacity-50"
       >
         {triggeringTest ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
         Send test event
@@ -916,6 +950,14 @@ export function EndpointExplorerPage({ endpointId }: { endpointId: string }) {
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
+                        onClick={handleCopyAsCurl}
+                        className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-1 text-xs text-slate-200 hover:bg-white/10"
+                      >
+                        {copiedCurl ? <Check className="h-3 w-3 text-acid-green" /> : <Copy className="h-3 w-3" />}
+                        {copiedCurl ? "Copied cURL" : "Copy as cURL"}
+                      </button>
+                      <button
+                        type="button"
                         onClick={loadPayloadPreview}
                         disabled={!canReadPayload || previewLoading}
                         className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-1 text-xs text-slate-200 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
@@ -964,6 +1006,8 @@ export function EndpointExplorerPage({ endpointId }: { endpointId: string }) {
                     Ingress Policy Snapshot
                   </div>
                   <div className="grid gap-2 text-xs text-slate-300 sm:grid-cols-2">
+                    <p>Provider: {getProviderPreset(endpoint?.ingress_provider).label}</p>
+                    <p>Outbound signing: {endpoint?.outbound_signing_enabled ? "Standard Webhooks v1" : "unsigned"}</p>
                     <p>HMAC: {endpoint?.hmac_enabled ? endpoint.ingress_signature_header ?? "enabled" : "disabled"}</p>
                     <p>
                       HMAC previous:{" "}
@@ -1146,6 +1190,47 @@ export function EndpointExplorerPage({ endpointId }: { endpointId: string }) {
           Endpoint is inactive. New ingress events and test deliveries are blocked.
         </section>
       ) : null}
+
+      {endpoint ? (
+        <section className="rounded-xl border border-white/10 bg-[#0b101b] p-4">
+          <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-white">
+            <Terminal className="h-4 w-4 text-acid-green" />
+            Quick Integration Snippets
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            <div>
+              <p className="mb-1 text-[11px] uppercase tracking-wide text-slate-400">
+                1. Trigger signed test webhook (CLI)
+              </p>
+              <pre className="overflow-x-auto rounded-lg border border-white/[0.08] bg-[#060911] p-2.5 font-mono text-[11px] text-slate-200">
+{`hookguard trigger --url http://localhost:8080/i/${endpoint.slug} \\
+  --provider ${endpoint.ingress_provider ?? "generic"} --secret "$SIGNING_SECRET"`}
+              </pre>
+            </div>
+            <div>
+              <p className="mb-1 text-[11px] uppercase tracking-wide text-slate-400">
+                2. Verify outbound Standard Webhooks (TypeScript)
+              </p>
+              <pre className="overflow-x-auto rounded-lg border border-white/[0.08] bg-[#060911] p-2.5 font-mono text-[11px] text-slate-200">
+{`import { verifyStandardWebhook } from "@hugart/hookguard-client";
+await verifyStandardWebhook(rawBody, req.headers, process.env.OUTBOUND_SECRET!);`}
+              </pre>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      <EndpointFormModal
+        isOpen={editModalOpen}
+        endpoint={endpoint}
+        canManage={canTriggerTest}
+        onClose={() => setEditModalOpen(false)}
+        onSaved={(updated) => {
+          setEndpoint(updated);
+          setEditModalOpen(false);
+          setActionMessage(`Updated endpoint /${updated.slug}.`);
+        }}
+      />
     </ConsoleShell>
   );
 }

@@ -131,16 +131,18 @@ type localRateWindow struct {
 }
 
 type ingressEndpointPolicy struct {
-	endpointActive       bool
-	endpointID           string
-	hmacSecret           string
-	hmacSecrets          []string
-	signatureHeader      string
-	ipAllowlist          []*net.IPNet
-	contentTypeAllowlist []string
-	methodAllowlist      []string
-	maxPayloadBytes      int64
-	rateLimitRPS         int
+	endpointActive        bool
+	endpointID            string
+	provider              string
+	timestampToleranceSec int
+	hmacSecret            string
+	hmacSecrets           []string
+	signatureHeader       string
+	ipAllowlist           []*net.IPNet
+	contentTypeAllowlist  []string
+	methodAllowlist       []string
+	maxPayloadBytes       int64
+	rateLimitRPS          int
 }
 
 type endpointPolicyCacheEntry struct {
@@ -1097,6 +1099,8 @@ func resolveIngressEndpointPolicy(ctx context.Context, slug string) (ingressEndp
 	var hmacSecretPreviousVersion string
 	var hmacSecretPreviousExpiresAt sql.NullTime
 	var signatureHeader string
+	var ingressProvider string
+	var timestampToleranceSec int
 	var ipAllowlist pq.StringArray
 	var contentTypeAllowlist pq.StringArray
 	var methodAllowlist pq.StringArray
@@ -1116,6 +1120,8 @@ func resolveIngressEndpointPolicy(ctx context.Context, slug string) (ingressEndp
 			COALESCE(ingress_hmac_secret_previous_encryption_version, ''),
 			ingress_hmac_secret_previous_expires_at,
 			COALESCE(ingress_signature_header, ''),
+			COALESCE(ingress_provider, 'generic'),
+			COALESCE(ingress_timestamp_tolerance_sec, 300),
 			COALESCE(ingress_ip_allowlist, ARRAY[]::TEXT[]),
 			COALESCE(ingress_content_type_allowlist, ARRAY[]::TEXT[]),
 			COALESCE(ingress_method_allowlist, ARRAY[]::TEXT[]),
@@ -1135,6 +1141,8 @@ func resolveIngressEndpointPolicy(ctx context.Context, slug string) (ingressEndp
 		&hmacSecretPreviousVersion,
 		&hmacSecretPreviousExpiresAt,
 		&signatureHeader,
+		&ingressProvider,
+		&timestampToleranceSec,
 		&ipAllowlist,
 		&contentTypeAllowlist,
 		&methodAllowlist,
@@ -1185,20 +1193,23 @@ func resolveIngressEndpointPolicy(ctx context.Context, slug string) (ingressEndp
 		return ingressEndpointPolicy{}, false, err
 	}
 
+	normalizedProvider := normalizeIngressProvider(ingressProvider)
 	policy := ingressEndpointPolicy{
-		endpointActive:       isActive,
-		endpointID:           strings.TrimSpace(endpointID),
-		hmacSecret:           hmacSecret,
-		hmacSecrets:          hmacSecrets,
-		signatureHeader:      strings.TrimSpace(signatureHeader),
-		ipAllowlist:          parsedAllowlist,
-		contentTypeAllowlist: parseContentTypeAllowlist([]string(contentTypeAllowlist)),
-		methodAllowlist:      parsedMethodAllowlist,
-		maxPayloadBytes:      endpointMaxPayloadBytes,
-		rateLimitRPS:         endpointRateLimitRPS,
+		endpointActive:        isActive,
+		endpointID:            strings.TrimSpace(endpointID),
+		provider:              normalizedProvider,
+		timestampToleranceSec: timestampToleranceSec,
+		hmacSecret:            hmacSecret,
+		hmacSecrets:           hmacSecrets,
+		signatureHeader:       strings.TrimSpace(signatureHeader),
+		ipAllowlist:           parsedAllowlist,
+		contentTypeAllowlist:  parseContentTypeAllowlist([]string(contentTypeAllowlist)),
+		methodAllowlist:       parsedMethodAllowlist,
+		maxPayloadBytes:       endpointMaxPayloadBytes,
+		rateLimitRPS:          endpointRateLimitRPS,
 	}
 	if len(policy.hmacSecrets) > 0 && policy.signatureHeader == "" {
-		policy.signatureHeader = defaultIngressSignatureHeader
+		policy.signatureHeader = defaultSignatureHeaderForProvider(normalizedProvider)
 	}
 	if policy.maxPayloadBytes < 0 {
 		policy.maxPayloadBytes = 0
@@ -2327,25 +2338,18 @@ func handleIngress(w http.ResponseWriter, r *http.Request) {
 
 	payloadSize := int64(len(bodyData))
 
-	signatureHeader := strings.TrimSpace(policy.signatureHeader)
-	if signatureHeader == "" {
-		signatureHeader = defaultIngressSignatureHeader
-	}
-	hmacSecrets := effectiveHMACSecrets(policy)
-	if len(hmacSecrets) > 0 {
-		rawSignature := r.Header.Get(signatureHeader)
-		if strings.TrimSpace(rawSignature) == "" {
-			webhooksReceived.WithLabelValues("rejected_signature_missing").Inc()
-			endpointPolicyRejectionsTotal.WithLabelValues("signature_missing").Inc()
-			http.Error(w, "Unauthorized: missing signature", http.StatusUnauthorized)
-			return
+	sigCheck := verifyProviderRequestSignature(policy, r.Header, bodyData, time.Now().UTC())
+	if !sigCheck.Valid {
+		outcomeLabel := "rejected_signature_invalid"
+		if sigCheck.Reason == "signature_missing" {
+			outcomeLabel = "rejected_signature_missing"
+		} else if sigCheck.Reason == "signature_timestamp_expired" {
+			outcomeLabel = "rejected_signature_expired"
 		}
-		if !verifyHMACSignatures(hmacSecrets, bodyData, rawSignature) {
-			webhooksReceived.WithLabelValues("rejected_signature_invalid").Inc()
-			endpointPolicyRejectionsTotal.WithLabelValues("signature_invalid").Inc()
-			http.Error(w, "Unauthorized: invalid signature", http.StatusUnauthorized)
-			return
-		}
+		webhooksReceived.WithLabelValues(outcomeLabel).Inc()
+		endpointPolicyRejectionsTotal.WithLabelValues(sigCheck.Reason).Inc()
+		http.Error(w, sigCheck.Message, http.StatusUnauthorized)
+		return
 	}
 
 	// Generate a unique Delivery ID

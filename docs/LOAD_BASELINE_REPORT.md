@@ -1,14 +1,10 @@
 # HookGuard Load Baseline Report
 
-Generated: 2026-02-28
+For measured Go hot-path micro-benchmarks (multi-provider signature verification, AES-256-GCM encryption, outbound Standard Webhooks signing, rate limiting, and SSRF checks), see **[Hot-Path Benchmarks](BENCHMARKS.md)**.
 
-Status in this workspace session: Docker daemon is unavailable locally, so live load numbers could not be captured here.
+## Full-Stack Load Testing Scenarios
 
-Use `./scripts/load/run_scenarios.sh` on a host with Docker/stack running to regenerate this file with measured values.
-Machine-readable output is also generated as `docs/load-results.json` and can be validated with
-`./scripts/load/assert_thresholds.sh`.
-
-The generated report includes:
+Run `./scripts/load/run_scenarios.sh` against a live Docker Compose stack to generate `docs/load-results.json` and validate SLO thresholds with `./scripts/load/assert_thresholds.sh`:
 
 - burst ingress
 - steady-state stream
@@ -20,3 +16,5 @@ The generated report includes:
 - replay storm + parallel ingress
 - large payload ingest
 - lag/pending/retry/DLQ snapshots
+
+See [Load Testing Guide](LOAD_TESTING.md) and [Sizing Guide](SIZING_GUIDE.md) for hardware sizing presets (`small`, `medium`, `large`).

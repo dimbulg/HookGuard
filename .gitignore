@@ -5,6 +5,8 @@ forwarder/forwarder_bin
 forwarder/forwarder
 cron/cron_bin
 cron/cron
+cli/hookguard
+dist/
 
 # Log files
 *.log

@@ -4,6 +4,7 @@ import { randomBytes } from 'crypto';
 import { isIP } from 'net';
 import { validateSSRFSafe } from '@/lib/ssrf';
 import { encryptEndpointSecret } from '@/lib/endpointSecretCrypto';
+import { getProviderPreset, normalizeIngressProvider } from '@/lib/providers';
 import {
     getRequestEndpointScope,
     getRequestAuthRole,
@@ -27,6 +28,8 @@ const MAX_INGRESS_RATE_LIMIT_RPS = 100_000;
 const MAX_DELIVERY_CIRCUIT_BREAKER_THRESHOLD = 10_000;
 const MIN_DELIVERY_CIRCUIT_BREAKER_OPEN_SECONDS = 1;
 const MAX_DELIVERY_CIRCUIT_BREAKER_OPEN_SECONDS = 86_400;
+const MIN_TIMESTAMP_TOLERANCE_SEC = 5;
+const MAX_TIMESTAMP_TOLERANCE_SEC = 86_400;
 const ENDPOINT_CREATE_LIMIT_WINDOW_MS = 60_000;
 const ENDPOINT_CREATE_GLOBAL_PER_MINUTE = Number(process.env.MANAGEMENT_ENDPOINT_CREATE_GLOBAL_PER_MINUTE ?? 120);
 const ENDPOINT_CREATE_ACTOR_PER_MINUTE = Number(process.env.MANAGEMENT_ENDPOINT_CREATE_ACTOR_PER_MINUTE ?? 30);
@@ -197,6 +200,9 @@ SELECT
     is_active,
     created_at,
     ingress_signature_header,
+    COALESCE(ingress_provider, 'generic') AS ingress_provider,
+    COALESCE(ingress_timestamp_tolerance_sec, 300) AS ingress_timestamp_tolerance_sec,
+    (outbound_signing_secret_encrypted IS NOT NULL) AS outbound_signing_enabled,
     COALESCE(ingress_ip_allowlist, ARRAY[]::TEXT[]) AS ingress_ip_allowlist,
     COALESCE(ingress_content_type_allowlist, ARRAY[]::TEXT[]) AS ingress_content_type_allowlist,
     COALESCE(ingress_method_allowlist, ARRAY[]::TEXT[]) AS ingress_method_allowlist,
@@ -409,6 +415,24 @@ export async function POST(request: Request) {
             fanoutTargetURLs.push(normalized);
         }
 
+        const parsedProvider = normalizeIngressProvider(body?.ingress_provider);
+        if (!parsedProvider) {
+            return NextResponse.json(
+                { error: 'Invalid ingress_provider. Supported: generic, stripe, github, shopify, slack, standard_webhooks, linear' },
+                { status: 400 },
+            );
+        }
+        const timestampToleranceParsed = parseOptionalPositiveInt(
+            body?.ingress_timestamp_tolerance_sec,
+            'ingress_timestamp_tolerance_sec',
+            MIN_TIMESTAMP_TOLERANCE_SEC,
+            MAX_TIMESTAMP_TOLERANCE_SEC,
+        );
+        if (timestampToleranceParsed.error) {
+            return NextResponse.json({ error: timestampToleranceParsed.error }, { status: 400 });
+        }
+        const ingressTimestampToleranceSec = timestampToleranceParsed.value ?? 300;
+
         const hmacSecretRaw = body?.ingress_hmac_secret;
         if (hmacSecretRaw != null && typeof hmacSecretRaw !== 'string') {
             return NextResponse.json({ error: 'ingress_hmac_secret must be a string' }, { status: 400 });
@@ -417,6 +441,18 @@ export async function POST(request: Request) {
         if (hmacSecret.length > MAX_SECRET_BYTES) {
             return NextResponse.json(
                 { error: `ingress_hmac_secret is too long (max ${MAX_SECRET_BYTES} characters)` },
+                { status: 400 },
+            );
+        }
+
+        const outboundSecretRaw = body?.outbound_signing_secret;
+        if (outboundSecretRaw != null && typeof outboundSecretRaw !== 'string') {
+            return NextResponse.json({ error: 'outbound_signing_secret must be a string' }, { status: 400 });
+        }
+        const outboundSecret = typeof outboundSecretRaw === 'string' ? outboundSecretRaw.trim() : '';
+        if (outboundSecret.length > MAX_SECRET_BYTES) {
+            return NextResponse.json(
+                { error: `outbound_signing_secret is too long (max ${MAX_SECRET_BYTES} characters)` },
                 { status: 400 },
             );
         }
@@ -438,7 +474,7 @@ export async function POST(request: Request) {
         let hmacSecretNonce: Buffer | null = null;
         let hmacSecretVersion: string | null = null;
         if (hmacSecret) {
-            signatureHeader = requestedSignatureHeader || DEFAULT_SIGNATURE_HEADER;
+            signatureHeader = requestedSignatureHeader || getProviderPreset(parsedProvider).defaultHeader || DEFAULT_SIGNATURE_HEADER;
             if (!SIGNATURE_HEADER_REGEX.test(signatureHeader)) {
                 return NextResponse.json(
                     { error: 'ingress_signature_header must contain only letters, digits, and hyphen (max 64)' },
@@ -454,6 +490,24 @@ export async function POST(request: Request) {
                 console.error('Failed to encrypt ingress_hmac_secret:', error);
                 return NextResponse.json(
                     { error: 'Server misconfigured: HOOKGUARD_ENCRYPTION_KEY is required for ingress_hmac_secret' },
+                    { status: 500 },
+                );
+            }
+        }
+
+        let outboundSecretEncrypted: Buffer | null = null;
+        let outboundSecretNonce: Buffer | null = null;
+        let outboundSecretVersion: string | null = null;
+        if (outboundSecret) {
+            try {
+                const encrypted = encryptEndpointSecret(outboundSecret);
+                outboundSecretEncrypted = encrypted.ciphertext;
+                outboundSecretNonce = encrypted.nonce;
+                outboundSecretVersion = encrypted.version;
+            } catch (error) {
+                console.error('Failed to encrypt outbound_signing_secret:', error);
+                return NextResponse.json(
+                    { error: 'Server misconfigured: HOOKGUARD_ENCRYPTION_KEY is required for outbound_signing_secret' },
                     { status: 500 },
                 );
             }
@@ -576,6 +630,11 @@ export async function POST(request: Request) {
                         ingress_hmac_secret_nonce,
                         ingress_hmac_secret_encryption_version,
                         ingress_signature_header,
+                        ingress_provider,
+                        ingress_timestamp_tolerance_sec,
+                        outbound_signing_secret_encrypted,
+                        outbound_signing_secret_nonce,
+                        outbound_signing_secret_encryption_version,
                         ingress_ip_allowlist,
                         ingress_content_type_allowlist,
                         ingress_method_allowlist,
@@ -584,7 +643,7 @@ export async function POST(request: Request) {
                         delivery_circuit_breaker_threshold,
                         delivery_circuit_breaker_open_seconds
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
                     RETURNING
                         id,
                         slug,
@@ -592,6 +651,9 @@ export async function POST(request: Request) {
                         is_active,
                         created_at,
                         ingress_signature_header,
+                        COALESCE(ingress_provider, 'generic') AS ingress_provider,
+                        COALESCE(ingress_timestamp_tolerance_sec, 300) AS ingress_timestamp_tolerance_sec,
+                        (outbound_signing_secret_encrypted IS NOT NULL) AS outbound_signing_enabled,
                         COALESCE(ingress_ip_allowlist, ARRAY[]::TEXT[]) AS ingress_ip_allowlist,
                         COALESCE(ingress_content_type_allowlist, ARRAY[]::TEXT[]) AS ingress_content_type_allowlist,
                         COALESCE(ingress_method_allowlist, ARRAY[]::TEXT[]) AS ingress_method_allowlist,
@@ -618,6 +680,11 @@ export async function POST(request: Request) {
                         hmacSecretNonce,
                         hmacSecretVersion,
                         signatureHeader,
+                        parsedProvider,
+                        ingressTimestampToleranceSec,
+                        outboundSecretEncrypted,
+                        outboundSecretNonce,
+                        outboundSecretVersion,
                         ingressIPAllowlist,
                         ingressContentTypeAllowlist,
                         ingressMethodAllowlist,

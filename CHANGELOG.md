@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
+Major developer-experience, protocol-interop, and production-readiness release turning HookGuard into a complete open-source inbound webhook gateway ecosystem.
+
+### Added
+
+- **7-Provider Cryptographic Edge Verification (`ingress/providers.go`):**
+  - Native, spec-compliant signature verification with zero-downtime key-rotation grace windows for **Stripe** (`Stripe-Signature: t=...,v1=...`), **GitHub** (`X-Hub-Signature-256`), **Shopify** (`X-Shopify-Hmac-Sha256` Base64), **Slack** (`X-Slack-Signature: v0=...` + `X-Slack-Request-Timestamp`), **Standard Webhooks v1.0** (`webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64>`, `whsec_` keys), **Linear** (`Linear-Signature`), and **Generic HMAC**.
+  - Replay-attack timestamp tolerance window enforcement (`ingress_timestamp_tolerance_sec`, default 300s) for timestamped providers.
+- **Unified Outbound Standard Webhooks Signing (`forwarder/signing.go`):**
+  - Optional per-endpoint encrypted `outbound_signing_secret` signs every outbound delivery, retry, and replay with Standard Webhooks v1.0 headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`) plus `X-HookGuard-Event` and `X-HookGuard-Signature-256`.
+- **Standalone Zero-Dependency Go CLI (`cli/`):**
+  - `hookguard dev`: zero-Docker/Postgres/Redis local webhook gateway, signature verifier, auto-retrying forwarder, and embedded live web inspector (`http://localhost:4040`) with 1-click replay and Copy-as-cURL.
+  - `hookguard trigger`, `hookguard verify`, plus full production control-plane commands (`status`, `endpoints`, `events`, `dlq`, `test-delivery`).
+- **Full Endpoint Lifecycle API (`GET/PATCH/DELETE /api/endpoints/{id}`):**
+  - Edit primary/fanout targets (SSRF-checked), pause/resume endpoints, change provider verification schemes, set/rotate outbound signing secrets, and delete endpoints with RBAC, tenant scoping, and immutable audit logging.
+- **Unified Dark-Mode Control Plane UI & Interactive Webhook Playground (`/playground`):**
+  - Unified `/login`, `/`, `/endpoints/[id]`, `/playground`, `/dlq`, and `/audit` under a cohesive obsidian + `#CCFF00` control plane while slashing `/` first-load JS to `124 KB` gzip (`180 KB` budget).
+  - Added Create/Edit Endpoint modal with 1-click provider presets & `whsec_` key generator, Pause/Resume/Delete controls, Copy-as-cURL, receiver integration snippets, and interactive `/playground`.
+- **Universal AI + Zero-Key Local SRE Heuristic DLQ Triage:**
+  - Supports **xAI Grok**, **OpenAI**, **OpenRouter**, or any **OpenAI-compatible endpoint** (including local Ollama via `HOOKGUARD_AI_*`) with strict pre-LLM secret redaction, PLUS instant zero-key local heuristic SRE triage (`mode="heuristic"` / `mode="auto"`).
+- **Polyglot SDKs & Universal MCP Server:**
+  - Runtime-agnostic Web Crypto `verifyStandardWebhook` / `signStandardWebhook` added to `sdk/typescript` (Node 20+, Cloudflare Workers, Vercel Edge, Deno, Bun).
+  - New zero-dependency **Go SDK** (`sdk/go`, including `net/http` `VerifyMiddleware`) and **Python SDK** (`sdk/python`, Python 3.10+).
+  - Expanded `@hookguard/mcp-server` (`mcp/`) from 8 to 12 tools with setup guides for **Claude Code, Cursor, OpenAI Codex, Claude Desktop, and Grok Build**.
+- **Production DevOps, Observability & Benchmarks:**
+  - Kubernetes Helm chart (`deploy/helm/hookguard/`), importable Grafana dashboard (`monitoring/grafana/hookguard-dashboard.json`), `docker-compose.prod.yml` (prebuilt GHCR images), `.goreleaser.yaml`, automated multi-arch release workflow (`.github/workflows/release.yml`), and measured Go micro-benchmarks (`docs/BENCHMARKS.md`).
+
+### Fixed
+
+- Added missing `DATABASE_URL` env binding to `hookguard-ingress` in `render.yaml`.
+- Updated `scripts/dev/webhook_sender.sh` so `shopify` emits real Base64 HMAC signatures and added `slack`, `standard_webhooks`, and `linear` presets.
+
 ## [0.1.0] - 2026-12-06
 
 Initial public Open Source release of **HookGuard** — a self-hosted webhook gateway, delivery control plane, TypeScript SDK, and native MCP server for **Grok Build**.

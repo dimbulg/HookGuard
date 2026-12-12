@@ -1,0 +1,69 @@
+package main
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestApplyOutboundSigningHeaders_StandardWebhooksV1(t *testing.T) {
+	rawKey := []byte("0123456789abcdef0123456789abcdef")
+	secret := "whsec_" + base64.StdEncoding.EncodeToString(rawKey)
+	payload := []byte(`{"event":"invoice.paid","amount":1999}`)
+	deliveryID := "d1111111-1111-4111-8111-111111111111"
+	eventID := "e2222222-2222-4222-8222-222222222222"
+	now := time.Unix(1750000123, 0).UTC()
+
+	req := httptest.NewRequest(http.MethodPost, "https://example.com/webhooks", nil)
+	applyOutboundSigningHeaders(req, deliveryID, eventID, payload, secret, now)
+
+	if got := req.Header.Get("X-HookGuard-Event"); got != eventID {
+		t.Fatalf("expected X-HookGuard-Event=%q, got %q", eventID, got)
+	}
+	msgID := req.Header.Get("webhook-id")
+	if msgID != "msg_"+deliveryID {
+		t.Fatalf("expected webhook-id=%q, got %q", "msg_"+deliveryID, msgID)
+	}
+	ts := req.Header.Get("webhook-timestamp")
+	if ts != "1750000123" {
+		t.Fatalf("expected webhook-timestamp=1750000123, got %q", ts)
+	}
+
+	// Verify Standard Webhooks v1 signature
+	sigHeader := req.Header.Get("webhook-signature")
+	if !strings.HasPrefix(sigHeader, "v1,") {
+		t.Fatalf("expected v1, prefix in webhook-signature, got %q", sigHeader)
+	}
+	expectedMac := hmac.New(sha256.New, rawKey)
+	expectedMac.Write([]byte(msgID + "." + ts + "." + string(payload)))
+	expectedSig := "v1," + base64.StdEncoding.EncodeToString(expectedMac.Sum(nil))
+	if sigHeader != expectedSig {
+		t.Fatalf("webhook-signature mismatch: got %q, want %q", sigHeader, expectedSig)
+	}
+
+	// Verify convenience hex header
+	rawMac := hmac.New(sha256.New, rawKey)
+	rawMac.Write(payload)
+	expectedHex := "sha256=" + hex.EncodeToString(rawMac.Sum(nil))
+	if got := req.Header.Get("X-HookGuard-Signature-256"); got != expectedHex {
+		t.Fatalf("X-HookGuard-Signature-256 mismatch: got %q, want %q", got, expectedHex)
+	}
+}
+
+func TestApplyOutboundSigningHeaders_UnsignedWhenSecretEmpty(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "https://example.com/webhooks", nil)
+	applyOutboundSigningHeaders(req, "deliv-1", "evt-1", []byte(`{}`), "", time.Now())
+
+	if got := req.Header.Get("webhook-signature"); got != "" {
+		t.Fatalf("expected empty webhook-signature when secret is empty, got %q", got)
+	}
+	if got := req.Header.Get("X-HookGuard-Event"); got != "evt-1" {
+		t.Fatalf("expected X-HookGuard-Event=evt-1, got %q", got)
+	}
+}

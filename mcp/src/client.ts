@@ -59,7 +59,7 @@ export class HookGuardMcpClient {
   private async request<T>(
     path: string,
     init: {
-      method?: 'GET' | 'POST';
+      method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
       query?: Record<string, unknown>;
       body?: unknown;
       requireAuth?: boolean;
@@ -155,6 +155,34 @@ export class HookGuardMcpClient {
     return this.request<Array<Record<string, unknown>>>('/api/endpoints');
   }
 
+  getEndpoint(endpointId: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(`/api/endpoints/${encodeURIComponent(endpointId)}`);
+  }
+
+  createEndpoint(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/api/endpoints', {
+      method: 'POST',
+      body,
+    });
+  }
+
+  updateEndpoint(endpointId: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(`/api/endpoints/${encodeURIComponent(endpointId)}`, {
+      method: 'PATCH',
+      body,
+    });
+  }
+
+  listEndpointEvents(
+    endpointId: string,
+    query?: { limit?: number; status?: string; search?: string },
+  ): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(
+      `/api/endpoints/${encodeURIComponent(endpointId)}/events`,
+      { query },
+    );
+  }
+
   listDlq(query: {
     limit?: number;
     cursor?: string;
@@ -210,6 +238,7 @@ export class HookGuardMcpClient {
     event_id?: string;
     dlq_reason?: string;
     dlq_error?: string;
+    mode?: 'ai' | 'heuristic' | 'auto';
   }): Promise<Record<string, unknown>> {
     return this.request<Record<string, unknown>>('/api/dlq/diagnose', {
       method: 'POST',

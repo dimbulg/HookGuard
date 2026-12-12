@@ -1,0 +1,191 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "hookguard.fullname" . }}-ingress
+  labels:
+    {{- include "hookguard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ingress
+spec:
+  replicas: {{ .Values.ingressService.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: ingress
+  template:
+    metadata:
+      labels:
+        {{- include "hookguard.labels" . | nindent 8 }}
+        app.kubernetes.io/component: ingress
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.ingressService.port | quote }}
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: ingress
+          image: "{{ .Values.image.registry }}/hookguard-ingress:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.ingressService.port }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.existingSecret }}
+          env:
+            - name: PORT
+              value: {{ .Values.ingressService.port | quote }}
+            {{- range $k, $v := .Values.ingressService.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.ingressService.resources | nindent 12 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "hookguard.fullname" . }}-forwarder
+  labels:
+    {{- include "hookguard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: forwarder
+spec:
+  replicas: {{ .Values.forwarder.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: forwarder
+  template:
+    metadata:
+      labels:
+        {{- include "hookguard.labels" . | nindent 8 }}
+        app.kubernetes.io/component: forwarder
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.forwarder.metricsPort | quote }}
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: forwarder
+          image: "{{ .Values.image.registry }}/hookguard-forwarder:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.forwarder.metricsPort }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.existingSecret }}
+          env:
+            - name: CONSUMER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- range $k, $v := .Values.forwarder.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.forwarder.resources | nindent 12 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "hookguard.fullname" . }}-management
+  labels:
+    {{- include "hookguard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: management
+spec:
+  replicas: {{ .Values.management.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: management
+  template:
+    metadata:
+      labels:
+        {{- include "hookguard.labels" . | nindent 8 }}
+        app.kubernetes.io/component: management
+    spec:
+      containers:
+        - name: management
+          image: "{{ .Values.image.registry }}/hookguard-management:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.management.port }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.existingSecret }}
+          livenessProbe:
+            httpGet:
+              path: /api/healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /api/readyz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.management.resources | nindent 12 }}
+{{- if .Values.cron.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "hookguard.fullname" . }}-cron
+  labels:
+    {{- include "hookguard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cron
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: cron
+  template:
+    metadata:
+      labels:
+        {{- include "hookguard.labels" . | nindent 8 }}
+        app.kubernetes.io/component: cron
+    spec:
+      containers:
+        - name: cron
+          image: "{{ .Values.image.registry }}/hookguard-cron:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.existingSecret }}
+          env:
+            {{- range $k, $v := .Values.cron.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.cron.resources | nindent 12 }}
+{{- end }}

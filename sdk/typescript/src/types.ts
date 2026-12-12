@@ -12,6 +12,14 @@ export type AuthPermission =
 
 export type DeliveryStatus = 'PENDING' | 'SUCCESS' | 'FAILED' | 'PENDING_RETRY' | 'RETRY_IN_PROGRESS';
 export type PayloadEncoding = 'utf8' | 'base64' | 'unavailable';
+export type IngressProvider =
+  | 'generic'
+  | 'stripe'
+  | 'github'
+  | 'shopify'
+  | 'slack'
+  | 'standard_webhooks'
+  | 'linear';
 
 export type ErrorResponse = {
   error: string;
@@ -38,6 +46,9 @@ export type Endpoint = {
   fanout_target_count?: number;
   is_active: boolean;
   hmac_enabled: boolean;
+  ingress_provider?: IngressProvider;
+  ingress_timestamp_tolerance_sec?: number | null;
+  outbound_signing_enabled?: boolean;
   ingress_signature_header: string | null;
   ingress_hmac_previous_active: boolean;
   ingress_hmac_secret_previous_expires_at: string | null;
@@ -54,8 +65,11 @@ export type Endpoint = {
 export type CreateEndpointRequest = {
   target_url: string;
   fanout_target_urls?: string[] | string;
+  ingress_provider?: IngressProvider;
+  ingress_timestamp_tolerance_sec?: number;
   ingress_hmac_secret?: string;
   ingress_signature_header?: string;
+  outbound_signing_secret?: string;
   ingress_ip_allowlist?: string[] | string;
   ingress_content_type_allowlist?: string[] | string;
   ingress_method_allowlist?: string[] | string;
@@ -63,6 +77,30 @@ export type CreateEndpointRequest = {
   ingress_rate_limit_rps?: number;
   delivery_circuit_breaker_threshold?: number;
   delivery_circuit_breaker_open_seconds?: number;
+};
+
+export type UpdateEndpointRequest = {
+  target_url?: string;
+  is_active?: boolean;
+  fanout_target_urls?: string[] | string;
+  ingress_provider?: IngressProvider;
+  ingress_timestamp_tolerance_sec?: number;
+  ingress_hmac_secret?: string | null;
+  ingress_signature_header?: string | null;
+  outbound_signing_secret?: string | null;
+  ingress_ip_allowlist?: string[] | string;
+  ingress_content_type_allowlist?: string[] | string;
+  ingress_method_allowlist?: string[] | string;
+  ingress_max_payload_bytes?: number | null;
+  ingress_rate_limit_rps?: number | null;
+  delivery_circuit_breaker_threshold?: number;
+  delivery_circuit_breaker_open_seconds?: number;
+};
+
+export type DeleteEndpointResponse = {
+  deleted: true;
+  id: string;
+  slug: string;
 };
 
 export type RotateEndpointHMACSecretRequest = {
@@ -318,9 +356,16 @@ export type HealthProbeResponse = {
   status: string;
 };
 
+export type DlqDiagnosticsProvider =
+  | 'xai'
+  | 'openai'
+  | 'openrouter'
+  | 'openai-compatible'
+  | 'heuristic';
+
 export type DlqDiagnosticsStatus = {
   enabled: boolean;
-  provider: 'xai';
+  provider: DlqDiagnosticsProvider;
   model: string | null;
 };
 
@@ -329,10 +374,11 @@ export type DiagnoseDlqRequest = {
   event_id?: string;
   dlq_reason?: string;
   dlq_error?: string;
+  mode?: 'ai' | 'heuristic' | 'auto';
 };
 
 export type DlqDiagnosisResponse = {
-  provider: 'xai';
+  provider: DlqDiagnosticsProvider;
   model: string;
   delivery_id: string | null;
   event_id: string;

@@ -59,6 +59,7 @@ export interface DlqDiagnosisResult {
 
 export interface DlqDiagnosticsConfig {
     enabled: boolean;
+    provider: 'xai' | 'openai' | 'openrouter' | 'openai-compatible';
     apiKey: string | null;
     model: string;
     baseUrl: string;
@@ -134,15 +135,70 @@ export class DlqDiagnosticsUpstreamError extends Error {
 export function loadDlqDiagnosticsConfig(
     env: NodeJS.ProcessEnv = process.env,
 ): DlqDiagnosticsConfig {
-    const apiKey = env.XAI_API_KEY?.trim() || null;
-    const model = env.XAI_MODEL?.trim() || DEFAULT_XAI_MODEL;
-    const rawBaseUrl = env.XAI_API_BASE_URL?.trim() || DEFAULT_XAI_BASE_URL;
-    const baseUrl = rawBaseUrl.replace(/\/+$/, '');
+    const genericKey = env.HOOKGUARD_AI_API_KEY?.trim() || null;
+    const xaiKey = env.XAI_API_KEY?.trim() || null;
+    const openaiKey = env.OPENAI_API_KEY?.trim() || null;
+    const openrouterKey = env.OPENROUTER_API_KEY?.trim() || null;
+
+    if (genericKey) {
+        const providerRaw = (env.HOOKGUARD_AI_PROVIDER?.trim().toLowerCase() || 'openai-compatible');
+        const provider: DlqDiagnosticsConfig['provider'] =
+            providerRaw === 'xai' || providerRaw === 'openai' || providerRaw === 'openrouter'
+                ? providerRaw
+                : 'openai-compatible';
+        const rawBaseUrl = env.HOOKGUARD_AI_BASE_URL?.trim() || 'https://api.openai.com/v1';
+        const model = env.HOOKGUARD_AI_MODEL?.trim() || 'gpt-4o-mini';
+        return {
+            enabled: true,
+            provider,
+            apiKey: genericKey,
+            model,
+            baseUrl: rawBaseUrl.replace(/\/+$/, ''),
+        };
+    }
+
+    if (xaiKey) {
+        const model = env.XAI_MODEL?.trim() || DEFAULT_XAI_MODEL;
+        const rawBaseUrl = env.XAI_API_BASE_URL?.trim() || DEFAULT_XAI_BASE_URL;
+        return {
+            enabled: true,
+            provider: 'xai',
+            apiKey: xaiKey,
+            model,
+            baseUrl: rawBaseUrl.replace(/\/+$/, ''),
+        };
+    }
+
+    if (openaiKey) {
+        const model = env.OPENAI_MODEL?.trim() || 'gpt-4o-mini';
+        const rawBaseUrl = env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1';
+        return {
+            enabled: true,
+            provider: 'openai',
+            apiKey: openaiKey,
+            model,
+            baseUrl: rawBaseUrl.replace(/\/+$/, ''),
+        };
+    }
+
+    if (openrouterKey) {
+        const model = env.OPENROUTER_MODEL?.trim() || 'openai/gpt-4o-mini';
+        const rawBaseUrl = env.OPENROUTER_BASE_URL?.trim() || 'https://openrouter.ai/api/v1';
+        return {
+            enabled: true,
+            provider: 'openrouter',
+            apiKey: openrouterKey,
+            model,
+            baseUrl: rawBaseUrl.replace(/\/+$/, ''),
+        };
+    }
+
     return {
-        enabled: Boolean(apiKey),
-        apiKey,
-        model,
-        baseUrl,
+        enabled: false,
+        provider: 'xai',
+        apiKey: null,
+        model: env.XAI_MODEL?.trim() || DEFAULT_XAI_MODEL,
+        baseUrl: (env.XAI_API_BASE_URL?.trim() || DEFAULT_XAI_BASE_URL).replace(/\/+$/, ''),
     };
 }
 
@@ -453,13 +509,158 @@ function normalizeDiagnosis(rawContent: string): DlqDiagnosisResult {
 }
 
 export interface DiagnoseWithGrokResponse {
-    provider: 'xai';
+    provider: 'xai' | 'openai' | 'openrouter' | 'openai-compatible' | 'heuristic';
     model: string;
     delivery_id: string | null;
     event_id: string;
     endpoint_slug: string;
     diagnosis: DlqDiagnosisResult;
     redaction: RedactionReport;
+}
+
+/**
+ * Deterministic, zero-key local SRE root-cause classifier. Runs 100% locally
+ * with no external network requests so every self-hosted deployment gets instant
+ * DLQ triage even when no external LLM API key is configured.
+ */
+export function diagnoseDlqHeuristic(input: DlqDiagnosticInput): DiagnoseWithGrokResponse {
+    const sanitized = sanitizeDiagnosticContext(input);
+    const status = sanitized.response_status_code;
+    const errText = `${sanitized.dlq_reason ?? ''} ${sanitized.dlq_error ?? ''} ${sanitized.response_body_excerpt ?? ''}`.toLowerCase();
+
+    let diagnosis: DlqDiagnosisResult;
+
+    if (errText.includes('ssrf') || errText.includes('blocked private') || errText.includes('internal host')) {
+        diagnosis = {
+            category: 'ssrf_policy',
+            severity: 'high',
+            summary: 'Outbound delivery blocked by HookGuard SSRF egress protection.',
+            root_cause: `Target URL (${sanitized.target_url}) resolved to a private, loopback, or restricted network range blocked by forwarder SSRF policy.`,
+            safe_to_replay: false,
+            replay_guidance: 'Update the endpoint target URL to a public host or explicitly allowlist the host before replaying.',
+            remediation_steps: [
+                'Verify the endpoint target_url points to the intended public webhook receiver.',
+                'If delivering to an internal cluster service intentionally, add its hostname to FORWARDER_SSRF_ALLOWLIST_HOSTS.',
+                'Send a single synthetic test delivery before replaying queued DLQ events.',
+            ],
+        };
+    } else if (status === 401 || status === 403 || errText.includes('signature') || errText.includes('unauthorized') || errText.includes('forbidden')) {
+        diagnosis = {
+            category: 'auth_signature',
+            severity: 'high',
+            summary: `Downstream receiver rejected authentication or signature (HTTP ${status ?? '401/403'}).`,
+            root_cause: `Target ${sanitized.target_url} rejected the delivery after ${sanitized.retry_count ?? 0} retries due to invalid credentials, signature mismatch, or missing auth headers.`,
+            safe_to_replay: false,
+            replay_guidance: 'Fix the shared signing secret or receiver authentication rules before replaying.',
+            remediation_steps: [
+                'Verify the endpoint outbound Standard Webhooks signing secret matches the downstream verifier.',
+                'Check whether downstream expects specific headers or IP allowlisting.',
+                'Use Endpoint Explorer -> Send Test Event to confirm HTTP 200 before replaying DLQ items.',
+            ],
+        };
+    } else if (status === 429 || errText.includes('rate limit') || errText.includes('too many requests')) {
+        diagnosis = {
+            category: 'rate_limited',
+            severity: 'medium',
+            summary: 'Downstream receiver throttled deliveries with HTTP 429 Too Many Requests.',
+            root_cause: `Target ${sanitized.target_url} exceeded its rate limit across ${sanitized.retry_count ?? 0} delivery attempts.`,
+            safe_to_replay: true,
+            replay_guidance: 'Safe to replay in small batches once target rate limits recover or per-endpoint RPS is lowered.',
+            remediation_steps: [
+                'Lower FORWARDER_ENDPOINT_RPS or endpoint ingress rate limit to match downstream capacity.',
+                'Verify downstream rate-limit window has reset.',
+                'Replay DLQ deliveries gradually rather than triggering a large bulk burst.',
+            ],
+        };
+    } else if (status != null && status >= 500) {
+        diagnosis = {
+            category: 'upstream_5xx',
+            severity: 'high',
+            summary: `Downstream service failed with transient HTTP ${status} error.`,
+            root_cause: `Target ${sanitized.target_url} returned HTTP ${status}${sanitized.response_time_ms != null ? ` in ${sanitized.response_time_ms}ms` : ''} across ${sanitized.retry_count ?? 0} retry attempts, exhausting automatic backoff.`,
+            safe_to_replay: true,
+            replay_guidance: 'Safe to replay once the downstream service is healthy and returns HTTP 2xx.',
+            remediation_steps: [
+                'Inspect downstream application logs and health checks for the failing timestamp window.',
+                'Run a synthetic test delivery against this endpoint to verify HTTP 200 recovery.',
+                'Replay the failed delivery from DLQ Inbox or via hookguard dlq replay.',
+            ],
+        };
+    } else if (status === 400 || status === 422 || errText.includes('validation') || errText.includes('schema') || errText.includes('json')) {
+        diagnosis = {
+            category: 'payload_schema',
+            severity: 'medium',
+            summary: `Downstream rejected payload format or schema (HTTP ${status ?? '4xx'}).`,
+            root_cause: `Target ${sanitized.target_url} returned HTTP ${status ?? '4xx'} indicating the request body or content type did not match the receiver contract.`,
+            safe_to_replay: false,
+            replay_guidance: 'Do not replay until the receiver accepts this payload schema or event version.',
+            remediation_steps: [
+                'Inspect the redacted payload excerpt and downstream response body for missing or mismatched fields.',
+                'Check whether an upstream provider API version changed the webhook payload structure.',
+                'Deploy a receiver schema fix, verify with Playground or test delivery, then replay.',
+            ],
+        };
+    } else if (status != null && status >= 400 && status < 500) {
+        diagnosis = {
+            category: 'upstream_4xx',
+            severity: 'medium',
+            summary: `Downstream returned permanent client error HTTP ${status}.`,
+            root_cause: `Target ${sanitized.target_url} responded with HTTP ${status} (for example, wrong route path or unsupported HTTP method ${sanitized.http_method}).`,
+            safe_to_replay: false,
+            replay_guidance: 'Verify target URL and HTTP method before replaying.',
+            remediation_steps: [
+                `Confirm ${sanitized.target_url} accepts HTTP ${sanitized.http_method} requests.`,
+                'Update the endpoint target_url if the route moved or was renamed.',
+                'Send a test delivery to verify 2xx status before replaying.',
+            ],
+        };
+    } else if (
+        status == null ||
+        errText.includes('timeout') ||
+        errText.includes('deadline exceeded') ||
+        errText.includes('connection refused') ||
+        errText.includes('no such host') ||
+        errText.includes('eof') ||
+        errText.includes('tls')
+    ) {
+        diagnosis = {
+            category: 'timeout_network',
+            severity: 'high',
+            summary: 'Delivery failed due to network error, DNS lookup failure, or upstream timeout.',
+            root_cause: `Forwarder could not receive an HTTP response from ${sanitized.target_url}${sanitized.response_time_ms != null ? ` (elapsed ${sanitized.response_time_ms}ms)` : ''}: ${sanitized.dlq_error ?? sanitized.response_body_excerpt ?? 'connection failure'}.`,
+            safe_to_replay: true,
+            replay_guidance: 'Safe to replay after verifying DNS, TLS certificate, and receiver response latency (<10s).',
+            remediation_steps: [
+                'Verify the target host is reachable and responds within the 10-second outbound timeout.',
+                'Ensure the receiver acknowledges webhooks asynchronously (return 200/202 quickly before heavy work).',
+                'Send a test delivery, then replay once connectivity is confirmed.',
+            ],
+        };
+    } else {
+        diagnosis = {
+            category: 'unknown',
+            severity: 'medium',
+            summary: 'Webhook delivery exhausted retries and landed in the Dead-Letter Queue.',
+            root_cause: sanitized.dlq_error || sanitized.dlq_reason || 'Review delivery attempt logs and downstream response body.',
+            safe_to_replay: false,
+            replay_guidance: 'Inspect the event payload and last delivery response before replaying.',
+            remediation_steps: [
+                'Open the event in Endpoint Explorer to inspect all delivery attempts and response headers.',
+                'Configure an optional LLM API key (XAI_API_KEY, OPENAI_API_KEY, or HOOKGUARD_AI_API_KEY) for deeper payload triage.',
+                'Verify target health with a single test delivery before replaying.',
+            ],
+        };
+    }
+
+    return {
+        provider: 'heuristic',
+        model: 'hookguard-sre-rules-v1',
+        delivery_id: sanitized.delivery_id,
+        event_id: sanitized.event_id,
+        endpoint_slug: sanitized.endpoint_slug,
+        diagnosis,
+        redaction: sanitized.redaction,
+    };
 }
 
 export async function diagnoseDlqWithGrok(
@@ -554,7 +755,7 @@ export async function diagnoseDlqWithGrok(
             : config.model;
 
     return {
-        provider: 'xai',
+        provider: config.provider,
         model: resolvedModel,
         delivery_id: sanitized.delivery_id,
         event_id: sanitized.event_id,

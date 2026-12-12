@@ -1,7 +1,7 @@
 {
   "name": "@hugart/hookguard-client",
-  "version": "0.1.0",
-  "description": "Typed TypeScript API client for HookGuard",
+  "version": "0.2.0",
+  "description": "Typed TypeScript API client and Standard Webhooks verifier for HookGuard",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -10,7 +10,8 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/verify.test.mjs"
   },
   "keywords": [
     "hookguard",

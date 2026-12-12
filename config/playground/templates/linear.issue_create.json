@@ -1,0 +1,15 @@
+{
+  "action": "create",
+  "type": "Issue",
+  "createdAt": "__TIMESTAMP_ISO__",
+  "webhookTimestamp": __TIMESTAMP_UNIX__000,
+  "data": {
+    "id": "lin___EVENT_ID__",
+    "identifier": "ENG-__ORDER_NUM__",
+    "title": "Investigate webhook 503 burst on billing worker",
+    "priority": 1,
+    "state": {
+      "name": "In Progress"
+    }
+  }
+}

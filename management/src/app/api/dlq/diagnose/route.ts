@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import pool from '@/lib/db';
 import { recordAuditEventSafe } from '@/lib/audit';
 import {
+    diagnoseDlqHeuristic,
     diagnoseDlqWithGrok,
     DlqDiagnosticsDisabledError,
     DlqDiagnosticsUpstreamError,
@@ -47,7 +48,7 @@ export async function GET(request: Request) {
     const config = loadDlqDiagnosticsConfig();
     return NextResponse.json({
         enabled: config.enabled,
-        provider: 'xai',
+        provider: config.provider,
         model: config.enabled ? config.model : null,
     });
 }
@@ -67,15 +68,6 @@ export async function POST(request: Request) {
     const actorKeyID = getRequestKeyID(request);
 
     const config = loadDlqDiagnosticsConfig();
-    if (!config.enabled) {
-        return NextResponse.json(
-            {
-                error: 'AI DLQ diagnostics is disabled. Set XAI_API_KEY on the management service to enable Grok triage.',
-                code: 'AI_DIAGNOSTICS_DISABLED',
-            },
-            { status: 503 },
-        );
-    }
 
     let body: Record<string, unknown>;
     try {
@@ -86,6 +78,19 @@ export async function POST(request: Request) {
         body = parsed as Record<string, unknown>;
     } catch {
         return NextResponse.json({ error: 'Invalid JSON request body' }, { status: 400 });
+    }
+
+    const rawMode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : 'ai';
+    const useHeuristic = rawMode === 'heuristic' || (rawMode === 'auto' && !config.enabled);
+
+    if (!useHeuristic && !config.enabled) {
+        return NextResponse.json(
+            {
+                error: 'AI DLQ diagnostics is disabled. Set XAI_API_KEY, OPENAI_API_KEY, or HOOKGUARD_AI_API_KEY on the management service — or pass mode="heuristic" for instant local SRE triage.',
+                code: 'AI_DIAGNOSTICS_DISABLED',
+            },
+            { status: 503 },
+        );
     }
 
     const deliveryId = typeof body.delivery_id === 'string' ? body.delivery_id.trim() : '';
@@ -216,29 +221,30 @@ export async function POST(request: Request) {
             }
         }
 
-        const diagnosis = await diagnoseDlqWithGrok(
-            {
-                delivery_id: row.delivery_id ?? null,
-                event_id: String(row.event_id),
-                endpoint_slug: String(row.endpoint_slug),
-                target_url: String(row.target_url),
-                http_method: String(row.http_method ?? 'POST'),
-                status: row.status ? String(row.status) : null,
-                response_status_code:
-                    row.response_status_code == null ? null : Number(row.response_status_code),
-                response_time_ms:
-                    row.response_time_ms == null ? null : Number(row.response_time_ms),
-                response_body: row.response_body == null ? null : String(row.response_body),
-                retry_count: row.retry_count == null ? null : Number(row.retry_count),
-                dlq_reason: dlqReason,
-                dlq_error: dlqError,
-                headers: decryptedHeaders,
-                query_params: normalizeStringMap(row.query_params),
-                payload_text: payloadText,
-                payload_size_bytes: Math.max(0, Number(row.payload_size_bytes ?? 0) || 0),
-            },
-            { config },
-        );
+        const diagnosticInput = {
+            delivery_id: row.delivery_id ?? null,
+            event_id: String(row.event_id),
+            endpoint_slug: String(row.endpoint_slug),
+            target_url: String(row.target_url),
+            http_method: String(row.http_method ?? 'POST'),
+            status: row.status ? String(row.status) : null,
+            response_status_code:
+                row.response_status_code == null ? null : Number(row.response_status_code),
+            response_time_ms:
+                row.response_time_ms == null ? null : Number(row.response_time_ms),
+            response_body: row.response_body == null ? null : String(row.response_body),
+            retry_count: row.retry_count == null ? null : Number(row.retry_count),
+            dlq_reason: dlqReason,
+            dlq_error: dlqError,
+            headers: decryptedHeaders,
+            query_params: normalizeStringMap(row.query_params),
+            payload_text: payloadText,
+            payload_size_bytes: Math.max(0, Number(row.payload_size_bytes ?? 0) || 0),
+        };
+
+        const diagnosis = useHeuristic
+            ? diagnoseDlqHeuristic(diagnosticInput)
+            : await diagnoseDlqWithGrok(diagnosticInput, { config });
 
         await recordAuditEventSafe({
             organizationId: organizationID,

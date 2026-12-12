@@ -39,7 +39,7 @@ function formatError(error: unknown) {
 export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer {
   const server = new McpServer({
     name: 'hookguard',
-    version: '0.1.0',
+    version: '0.2.0',
   });
 
   server.registerTool(
@@ -47,7 +47,7 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
     {
       title: 'HookGuard Health & Operational Summary',
       description:
-        'Check HookGuard management health, readiness, authenticated RBAC role, queue lag, retry depth, DLQ depth, and xAI Grok diagnostics status.',
+        'Check HookGuard management health, readiness, authenticated RBAC role, queue lag, retry depth, DLQ depth, and AI diagnostics configuration.',
       inputSchema: {
         window_minutes: z
           .number()
@@ -116,6 +116,84 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
           count: endpoints.length,
           endpoints,
         });
+      } catch (error) {
+        return formatError(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'hookguard_get_endpoint',
+    {
+      title: 'Get Single Endpoint Details',
+      description:
+        'Inspect a single webhook endpoint by endpoint_id, including provider verification scheme, outbound Standard Webhooks signing status, fanout targets, and circuit breaker settings.',
+      inputSchema: {
+        endpoint_id: z
+          .string()
+          .regex(UUID_REGEX, 'endpoint_id must be a valid UUID')
+          .describe('UUID of the endpoint to inspect.'),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ endpoint_id }) => {
+      try {
+        const endpoint = await client.getEndpoint(endpoint_id);
+        return jsonToolResult(endpoint);
+      } catch (error) {
+        return formatError(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'hookguard_list_events',
+    {
+      title: 'List Endpoint Webhook Events',
+      description:
+        'List recent persisted webhook events for a specific endpoint with optional status and search filtering.',
+      inputSchema: {
+        endpoint_id: z
+          .string()
+          .regex(UUID_REGEX, 'endpoint_id must be a valid UUID')
+          .describe('UUID of the endpoint.'),
+        status: z
+          .enum(['all', 'failed', 'pending', 'successful', 'manual'])
+          .optional()
+          .describe('Optional delivery status filter (default: all).'),
+        search: z
+          .string()
+          .max(128)
+          .optional()
+          .describe('Optional search substring (event ID, delivery ID, or HTTP method).'),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe('Maximum number of events to return (default: 20).'),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ endpoint_id, status, search, limit }) => {
+      try {
+        const events = await client.listEndpointEvents(endpoint_id, {
+          status: status ?? 'all',
+          search,
+          limit: limit ?? 20,
+        });
+        return jsonToolResult(events);
       } catch (error) {
         return formatError(error);
       }
@@ -253,9 +331,9 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
   server.registerTool(
     'hookguard_diagnose_dlq',
     {
-      title: 'Diagnose DLQ Failure with Grok (xAI)',
+      title: 'Diagnose DLQ Failure (AI or Local SRE Heuristics)',
       description:
-        'Run redacted root-cause triage on a failed DLQ delivery or event using xAI Grok API (requires XAI_API_KEY on HookGuard management). Sensitive headers and tokens are automatically redacted before sending to Grok.',
+        'Run redacted root-cause triage on a failed DLQ delivery or event. Supports mode="auto" (uses configured AI provider such as xAI Grok, OpenAI, OpenRouter, or Ollama, falling back to zero-key local SRE heuristic rules), mode="heuristic" (always local, zero external calls), or mode="ai" (requires external AI API key).',
       inputSchema: {
         delivery_id: z
           .string()
@@ -277,6 +355,10 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
           .max(1024)
           .optional()
           .describe('Optional DLQ error string from hookguard_list_dlq.'),
+        mode: z
+          .enum(['ai', 'heuristic', 'auto'])
+          .optional()
+          .describe('Diagnostics mode: "ai" (external LLM only), "heuristic" (local rules), or "auto" (LLM if configured else local rules).'),
       },
       annotations: {
         readOnlyHint: true,
@@ -285,7 +367,7 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
         openWorldHint: true,
       },
     },
-    async ({ delivery_id, event_id, dlq_reason, dlq_error }) => {
+    async ({ delivery_id, event_id, dlq_reason, dlq_error, mode }) => {
       if (!delivery_id && !event_id) {
         return jsonToolResult(
           { error: 'Provide either delivery_id or event_id to diagnose.' },
@@ -298,6 +380,7 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
           event_id,
           dlq_reason,
           dlq_error,
+          mode,
         });
         return jsonToolResult(diagnosis);
       } catch (error) {
@@ -437,6 +520,113 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
           http_method,
           ...queued,
         });
+      } catch (error) {
+        return formatError(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'hookguard_create_endpoint',
+    {
+      title: 'Create Webhook Endpoint (Guarded Mutation)',
+      description:
+        'Create a single new HookGuard webhook endpoint with optional provider verification preset and circuit breaker policy. Pass confirm=true to execute; omitting confirm returns a safe dry-run preview.',
+      inputSchema: {
+        target_url: z
+          .string()
+          .url()
+          .describe('Public SSRF-safe downstream URL to forward webhooks to.'),
+        ingress_provider: z
+          .enum(['generic', 'stripe', 'github', 'shopify', 'slack', 'standard_webhooks', 'linear'])
+          .default('generic')
+          .describe('Inbound signature verification preset (default: generic).'),
+        delivery_circuit_breaker_threshold: z
+          .number()
+          .int()
+          .min(0)
+          .max(10000)
+          .optional()
+          .describe('Optional consecutive failure threshold for circuit breaker.'),
+        confirm: z
+          .boolean()
+          .default(false)
+          .describe('Safety guardrail: pass true to create the endpoint. Defaults to false (dry-run).'),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async ({ target_url, ingress_provider, delivery_circuit_breaker_threshold, confirm }) => {
+      try {
+        if (!confirm) {
+          return jsonToolResult({
+            dry_run: true,
+            action: 'hookguard_create_endpoint',
+            target_url,
+            ingress_provider,
+            delivery_circuit_breaker_threshold: delivery_circuit_breaker_threshold ?? 0,
+            message:
+              'Dry-run safety check: endpoint was NOT created. Re-call with confirm=true to create this endpoint.',
+          });
+        }
+        const created = await client.createEndpoint({
+          target_url,
+          ingress_provider,
+          ...(delivery_circuit_breaker_threshold != null
+            ? { delivery_circuit_breaker_threshold }
+            : {}),
+        });
+        return jsonToolResult({ dry_run: false, ...created });
+      } catch (error) {
+        return formatError(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'hookguard_set_endpoint_active',
+    {
+      title: 'Pause or Resume Endpoint (Guarded Mutation)',
+      description:
+        'Pause or resume a single HookGuard endpoint (sets is_active=false or true) during incidents or maintenance windows. Pass confirm=true to execute; omitting confirm returns a safe dry-run preview.',
+      inputSchema: {
+        endpoint_id: z
+          .string()
+          .regex(UUID_REGEX, 'endpoint_id must be a valid UUID')
+          .describe('UUID of the endpoint to pause or resume.'),
+        is_active: z
+          .boolean()
+          .describe('Set to false to pause ingest/delivery, or true to resume.'),
+        confirm: z
+          .boolean()
+          .default(false)
+          .describe('Safety guardrail: pass true to apply the state change. Defaults to false (dry-run).'),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ endpoint_id, is_active, confirm }) => {
+      try {
+        if (!confirm) {
+          return jsonToolResult({
+            dry_run: true,
+            action: 'hookguard_set_endpoint_active',
+            endpoint_id,
+            is_active,
+            message:
+              'Dry-run safety check: endpoint state was NOT changed. Re-call with confirm=true to apply.',
+          });
+        }
+        const updated = await client.updateEndpoint(endpoint_id, { is_active });
+        return jsonToolResult({ dry_run: false, ...updated });
       } catch (error) {
         return formatError(error);
       }

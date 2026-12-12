@@ -60,25 +60,31 @@ function parseToolJson(result: Awaited<ReturnType<Client['callTool']>>): Record<
   return JSON.parse(first?.text ?? '{}') as Record<string, unknown>;
 }
 
-test('registers all 8 HookGuard MCP tools with expected safety annotations', async () => {
+test('registers all 12 HookGuard MCP tools with expected safety annotations', async () => {
   const harness = await setupHarness(() => jsonRes({}));
   try {
     const listed = await harness.client.listTools();
     const byName = new Map(listed.tools.map((t) => [t.name, t]));
     assert.deepEqual(Array.from(byName.keys()).sort(), [
+      'hookguard_create_endpoint',
       'hookguard_diagnose_dlq',
+      'hookguard_get_endpoint',
       'hookguard_health',
       'hookguard_inspect_delivery',
       'hookguard_inspect_event',
       'hookguard_list_dlq',
       'hookguard_list_endpoints',
+      'hookguard_list_events',
       'hookguard_replay_delivery',
       'hookguard_send_test_delivery',
+      'hookguard_set_endpoint_active',
     ]);
 
     for (const roName of [
       'hookguard_health',
       'hookguard_list_endpoints',
+      'hookguard_get_endpoint',
+      'hookguard_list_events',
       'hookguard_list_dlq',
       'hookguard_inspect_event',
       'hookguard_inspect_delivery',
@@ -87,7 +93,12 @@ test('registers all 8 HookGuard MCP tools with expected safety annotations', asy
       assert.equal(byName.get(roName)?.annotations?.readOnlyHint, true, `${roName} must be readOnlyHint`);
     }
 
-    for (const mutName of ['hookguard_replay_delivery', 'hookguard_send_test_delivery']) {
+    for (const mutName of [
+      'hookguard_replay_delivery',
+      'hookguard_send_test_delivery',
+      'hookguard_create_endpoint',
+      'hookguard_set_endpoint_active',
+    ]) {
       assert.equal(byName.get(mutName)?.annotations?.readOnlyHint, false, `${mutName} must be mutating`);
     }
   } finally {

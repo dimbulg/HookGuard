@@ -774,9 +774,10 @@ type EventPayload struct {
 	Payload           []byte              `json:"payload,omitempty"`
 	HeadersEncrypted  *encryptedBlob      `json:"headers_encrypted,omitempty"`
 	PayloadEncrypted  *encryptedBlob      `json:"payload_encrypted,omitempty"`
-	EncryptionVersion string              `json:"encryption_version,omitempty"`
-	PayloadSize       int64               `json:"payload_size_bytes"`
-	ReceivedAt        time.Time           `json:"received_at"`
+	EncryptionVersion     string              `json:"encryption_version,omitempty"`
+	PayloadSize           int64               `json:"payload_size_bytes"`
+	ReceivedAt            time.Time           `json:"received_at"`
+	OutboundSigningKey string `json:"-"`
 }
 
 type encryptedHeadersEnvelope struct {
@@ -2104,6 +2105,8 @@ func processReferencedStreamEvent(ctx context.Context, msg redis.XMessage, queue
 		targetEvent := forwardEvent
 		targetEvent.DeliveryID = targetDeliveryID
 		targetEvent.TargetID = target.targetID
+		targetEvent.EventID = eventID
+		targetEvent.OutboundSigningKey = loadOutboundSigningKey(ctx, endpointID)
 
 		if !endpointActive {
 			nextRetryAt, scheduled, parkErr := parkInactiveEndpointDelivery(ctx, targetDeliveryID, eventID, targetEvent.IsManual)
@@ -2666,15 +2669,17 @@ func processMessage(ctx context.Context, msg redis.XMessage) error {
 	defer releaseInflight()
 
 	forwardEvent := EventPayload{
-		DeliveryID:  event.DeliveryID,
-		Slug:        event.Slug,
-		HTTPMethod:  event.HTTPMethod,
-		IsManual:    event.IsManual,
-		Headers:     decoded.forwardHeaders,
-		QueryParams: event.QueryParams,
-		Payload:     decoded.forwardPayload,
-		PayloadSize: event.PayloadSize,
-		ReceivedAt:  event.ReceivedAt,
+		DeliveryID:            event.DeliveryID,
+		EventID:               event.EventID,
+		Slug:                  event.Slug,
+		HTTPMethod:            event.HTTPMethod,
+		IsManual:              event.IsManual,
+		Headers:               decoded.forwardHeaders,
+		QueryParams:           event.QueryParams,
+		Payload:               decoded.forwardPayload,
+		PayloadSize:           event.PayloadSize,
+		ReceivedAt:            event.ReceivedAt,
+		OutboundSigningKey: loadOutboundSigningKey(ctx, endpointID),
 	}
 
 	// Forward Request
@@ -2999,6 +3004,7 @@ func forwardRequest(ctx context.Context, targetURL string, deliveryID string, ev
 	if event.IsManual {
 		req.Header.Set("X-HookGuard-Replay", "true")
 	}
+	applyOutboundSigningHeaders(req, deliveryID, event.EventID, event.Payload, event.OutboundSigningKey, time.Now().UTC())
 
 	start := time.Now()
 	resp, err := httpClient.Do(req)
@@ -4805,14 +4811,16 @@ func processSingleRetry(ctx context.Context, row retryDeliveryRow) {
 	}
 
 	event := EventPayload{
-		DeliveryID:  row.DeliveryID,
-		Slug:        row.Slug,
-		HTTPMethod:  row.HTTPMethod,
-		IsManual:    row.IsManual,
-		Headers:     headers,
-		QueryParams: queryParams,
-		Payload:     payload,
-		ReceivedAt:  row.ReceivedAt,
+		DeliveryID:            row.DeliveryID,
+		EventID:               row.EventID,
+		Slug:                  row.Slug,
+		HTTPMethod:            row.HTTPMethod,
+		IsManual:              row.IsManual,
+		Headers:               headers,
+		QueryParams:           queryParams,
+		Payload:               payload,
+		ReceivedAt:            row.ReceivedAt,
+		OutboundSigningKey: loadOutboundSigningKey(ctx, row.EndpointID),
 	}
 
 	slog.Info("Retrying delivery", "delivery_id", row.DeliveryID, "attempt", row.RetryCount, "max_retries", maxRetries, "target_url", row.TargetURL)

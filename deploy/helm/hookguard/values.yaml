@@ -1,0 +1,76 @@
+image:
+  registry: ghcr.io/dimbulg
+  tag: "0.2.0"
+  pullPolicy: IfNotPresent
+
+# Reference an existing Kubernetes Secret containing:
+#   DATABASE_URL, REDIS_URL, HOOKGUARD_ENCRYPTION_KEY,
+#   HOOKGUARD_API_KEY, HOOKGUARD_SESSION_SECRET
+# Optional AI triage keys: XAI_API_KEY, OPENAI_API_KEY, HOOKGUARD_AI_API_KEY
+existingSecret: hookguard-secrets
+
+ingressService:
+  replicas: 2
+  port: 8080
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  env:
+    INGRESS_RATE_LIMIT_PER_SLUG_RPS: "100"
+    INGRESS_RATE_LIMIT_PER_IP_RPS: "200"
+    INGRESS_MAX_PAYLOAD_BYTES: "2097152"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 256Mi
+
+forwarder:
+  replicas: 2
+  metricsPort: 9090
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  env:
+    FORWARDER_STREAM_CONCURRENCY: "32"
+    FORWARDER_MAX_RETRIES: "5"
+    FORWARDER_RETRY_BASE_DELAY_SEC: "30"
+    FORWARDER_ENDPOINT_RPS: "50"
+    FORWARDER_ENDPOINT_MAX_INFLIGHT: "10"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 256Mi
+
+management:
+  replicas: 2
+  port: 3000
+  resources:
+    requests:
+      cpu: 150m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+
+cron:
+  enabled: true
+  env:
+    HOOKGUARD_RETENTION_DAYS: "7"
+    HOOKGUARD_AUDIT_RETENTION_DAYS: "180"
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi

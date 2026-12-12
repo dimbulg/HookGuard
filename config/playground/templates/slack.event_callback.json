@@ -1,0 +1,15 @@
+{
+  "token": "verification_placeholder",
+  "team_id": "T01HOOKGUARD",
+  "api_app_id": "A01HOOKGUARD",
+  "event": {
+    "type": "app_mention",
+    "user": "U01ENGINEER",
+    "text": "<@U01BOT> replay failed payments deliveries",
+    "ts": "__TIMESTAMP_UNIX__.000200",
+    "channel": "C01INCIDENTS"
+  },
+  "type": "event_callback",
+  "event_id": "Ev__EVENT_ID__",
+  "event_time": __TIMESTAMP_UNIX__
+}

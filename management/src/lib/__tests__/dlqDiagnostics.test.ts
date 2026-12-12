@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+    diagnoseDlqHeuristic,
     diagnoseDlqWithGrok,
     DlqDiagnosticsDisabledError,
     DlqDiagnosticsUpstreamError,
@@ -174,5 +175,52 @@ describe('dlqDiagnostics', () => {
             name: DlqDiagnosticsUpstreamError.name,
             status: 429,
         });
+    });
+
+    it('supports provider-agnostic OpenAI-compatible AI config via HOOKGUARD_AI_API_KEY and OPENAI_API_KEY', () => {
+        const customCfg = loadDlqDiagnosticsConfig({
+            HOOKGUARD_AI_API_KEY: ['custom', 'key', '123'].join('-'),
+            HOOKGUARD_AI_BASE_URL: 'http://ollama.internal:11434/v1/',
+            HOOKGUARD_AI_MODEL: 'llama3.3',
+        } as unknown as NodeJS.ProcessEnv);
+        expect(customCfg.enabled).toBe(true);
+        expect(customCfg.provider).toBe('openai-compatible');
+        expect(customCfg.baseUrl).toBe('http://ollama.internal:11434/v1');
+        expect(customCfg.model).toBe('llama3.3');
+
+        const openaiCfg = loadDlqDiagnosticsConfig({
+            OPENAI_API_KEY: ['sk', 'mock', 'unit'].join('-'),
+        } as unknown as NodeJS.ProcessEnv);
+        expect(openaiCfg.enabled).toBe(true);
+        expect(openaiCfg.provider).toBe('openai');
+        expect(openaiCfg.model).toBe('gpt-4o-mini');
+    });
+
+    it('runs instant zero-key local heuristic SRE triage with full redaction', () => {
+        const authResult = diagnoseDlqHeuristic(makeBaseInput({ response_status_code: 401 }));
+        expect(authResult.provider).toBe('heuristic');
+        expect(authResult.diagnosis.category).toBe('auth_signature');
+        expect(authResult.diagnosis.safe_to_replay).toBe(false);
+        expect(authResult.redaction.headers_redacted).toBe(4);
+
+        const transientResult = diagnoseDlqHeuristic(
+            makeBaseInput({
+                response_status_code: 503,
+                response_body: 'upstream overloaded',
+                dlq_error: 'HTTP 503 Service Unavailable',
+            }),
+        );
+        expect(transientResult.diagnosis.category).toBe('upstream_5xx');
+        expect(transientResult.diagnosis.safe_to_replay).toBe(true);
+
+        const ssrfResult = diagnoseDlqHeuristic(
+            makeBaseInput({
+                response_status_code: null,
+                response_body: 'target URL points to a blocked private/internal host',
+                dlq_error: 'SSRF blocked',
+            }),
+        );
+        expect(ssrfResult.diagnosis.category).toBe('ssrf_policy');
+        expect(ssrfResult.diagnosis.safe_to_replay).toBe(false);
     });
 });

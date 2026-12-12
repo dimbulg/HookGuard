@@ -1,20 +1,35 @@
-<p align="left">
-  <img src="../../assets/hookguard-logo.png" alt="HookGuard logo" width="64" height="64" />
-</p>
+# HookGuard TypeScript SDK (`@hugart/hookguard-client`)
 
-# @hugart/hookguard-client
+Zero-dependency TypeScript client for the HookGuard Management/Ingress API plus Standard Webhooks v1.0 receiver signature verification.
 
-Typed TypeScript client for HookGuard management and ingress APIs.
-
-## Install (local workspace)
+## Build & Test
 
 ```bash
 cd sdk/typescript
 npm ci
-npm run build
+npm run typecheck
+npm test
 ```
 
-## Usage
+## Verify Outbound HookGuard Webhooks (Standard Webhooks v1.0)
+
+Verify webhooks forwarded by HookGuard in 3 lines — regardless of whether the inbound source was Stripe, GitHub, Shopify, Slack, or Linear:
+
+```ts
+import { verifyStandardWebhook } from '@hugart/hookguard-client';
+
+export async function POST(req: Request) {
+  const rawBody = await req.text();
+  const verified = await verifyStandardWebhook(
+    rawBody,
+    req.headers,
+    process.env.HOOKGUARD_OUTBOUND_SECRET!,
+  );
+  return Response.json({ ok: true, webhookId: verified.webhookId });
+}
+```
+
+## Control Plane Client
 
 ```ts
 import { HookGuardClient } from '@hugart/hookguard-client';
@@ -26,44 +41,16 @@ const client = new HookGuardClient({
 });
 
 const endpoint = await client.createEndpoint({
-  target_url: 'https://example.com/webhooks/receiver',
-  fanout_target_urls: ['https://example.com/webhooks/receiver-backup'],
-  ingress_method_allowlist: ['POST'],
-  ingress_max_payload_bytes: 65536,
-  ingress_rate_limit_rps: 200,
+  target_url: 'https://api.yourapp.com/webhooks/stripe',
+  ingress_provider: 'stripe',
+  ingress_hmac_secret: process.env.STRIPE_WEBHOOK_SECRET,
+  outbound_signing_secret: process.env.HOOKGUARD_OUTBOUND_SECRET,
   delivery_circuit_breaker_threshold: 5,
-  delivery_circuit_breaker_open_seconds: 60,
 });
 
-await client.rotateEndpointHMACSecret(endpoint.id, {
-  new_ingress_hmac_secret: 'next-shared-secret',
-  grace_period_seconds: 900,
+await client.updateEndpoint(endpoint.id, { is_active: false });
+const diagnosis = await client.diagnoseDlq({
+  delivery_id: '00000000-0000-0000-0000-000000000101',
+  mode: 'auto',
 });
-
-const accepted = await client.ingestWebhook(endpoint.slug, {
-  type: 'invoice.created',
-  source: 'sdk-example',
-});
-
-const details = await client.getEventDetails(accepted.delivery_id);
-console.log(details.deliveries[0]?.status);
 ```
-
-## Covered methods
-
-- Auth: `authCheck`, `login`, `logout`
-- Endpoints: `listEndpoints`, `createEndpoint`, `rotateEndpointHMACSecret`, `createTestDelivery`
-- Events: `listEndpointEvents`, `getEventDetails`, `previewEventPayload`, `downloadEventPayload`
-- Deliveries: `getDeliveryDetails`, `replayDelivery`, `replayDeliveriesBulk`
-- Operations: `listDlqItems`, `getDlqDiagnosticsStatus`, `diagnoseDlq`, `getDashboardSummary`, `listAuditEvents`, `getManagementHealth`, `getManagementReadiness`
-- Ingress: `ingestWebhook`
-
-## API errors
-
-Client methods throw `HookGuardApiError` with:
-
-- `status`
-- `statusText`
-- `body` (parsed JSON if available)
-
-Use `asErrorResponse(error.body)` helper for typed error extraction.

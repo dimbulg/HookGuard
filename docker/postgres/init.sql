@@ -14,6 +14,11 @@ CREATE TABLE IF NOT EXISTS endpoints (
     ingress_hmac_secret_previous_encryption_version VARCHAR(32),
     ingress_hmac_secret_previous_expires_at TIMESTAMPTZ,
     ingress_signature_header VARCHAR(64),
+    ingress_provider VARCHAR(32) NOT NULL DEFAULT 'generic',
+    ingress_timestamp_tolerance_sec INT NOT NULL DEFAULT 300,
+    outbound_signing_secret_encrypted BYTEA,
+    outbound_signing_secret_nonce BYTEA,
+    outbound_signing_secret_encryption_version VARCHAR(32),
     ingress_ip_allowlist TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
     ingress_content_type_allowlist TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
     ingress_method_allowlist TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
@@ -217,6 +222,11 @@ ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS ingress_hmac_secret_previous_nonc
 ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS ingress_hmac_secret_previous_encryption_version VARCHAR(32);
 ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS ingress_hmac_secret_previous_expires_at TIMESTAMPTZ;
 ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS ingress_signature_header VARCHAR(64);
+ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS ingress_provider VARCHAR(32) NOT NULL DEFAULT 'generic';
+ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS ingress_timestamp_tolerance_sec INT NOT NULL DEFAULT 300;
+ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS outbound_signing_secret_encrypted BYTEA;
+ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS outbound_signing_secret_nonce BYTEA;
+ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS outbound_signing_secret_encryption_version VARCHAR(32);
 ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS ingress_ip_allowlist TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
 ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS ingress_content_type_allowlist TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
 ALTER TABLE endpoints ADD COLUMN IF NOT EXISTS ingress_method_allowlist TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];

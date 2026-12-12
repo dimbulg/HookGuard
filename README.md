@@ -1,43 +1,77 @@
 <p align="center">
-  <img src="assets/hookguard-logo.png" alt="HookGuard logo" width="112" height="112" />
+  <img src="assets/hookguard-logo.png" alt="HookGuard logo" width="104" height="104" />
 </p>
 
 <h1 align="center">HookGuard</h1>
 
 <p align="center">
-  <strong>Self-hosted webhook gateway, delivery control plane, and native MCP server for Grok Build.</strong>
+  <strong>The MIT-licensed, self-hosted inbound webhook gateway &amp; delivery control plane.</strong><br />
+  Verify Stripe, GitHub, Shopify, Slack, Linear &amp; Standard Webhooks at the edge — persist durably in PostgreSQL — deliver reliably with retries, circuit breakers, fanout, DLQ triage, a zero-dependency local CLI, and a universal MCP server.
 </p>
 
 <p align="center">
   <a href="https://github.com/dimbulg/HookGuard/actions/workflows/ci.yml"><img src="https://github.com/dimbulg/HookGuard/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License: MIT" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-ccff00?labelColor=060911" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.24+" />
   <img src="https://img.shields.io/badge/Next.js-15-000000?logo=next.js&logoColor=white" alt="Next.js 15" />
   <a href="openapi/hookguard.v1.yaml"><img src="https://img.shields.io/badge/OpenAPI-3.1.0-6BA539?logo=openapiinitiative&logoColor=white" alt="OpenAPI 3.1.0" /></a>
-  <a href="mcp/README.md"><img src="https://img.shields.io/badge/MCP-Grok%20Build%20Ready-6366F1" alt="MCP Ready" /></a>
+  <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/Standard%20Webhooks-v1.0-10B981" alt="Standard Webhooks v1.0" /></a>
+  <a href="mcp/README.md"><img src="https://img.shields.io/badge/MCP-12%20Guarded%20Tools-6366F1" alt="Universal MCP Server" /></a>
 </p>
-
-HookGuard accepts inbound webhooks, persists them durably in **PostgreSQL** before publishing to **Redis Streams**, forwards them asynchronously with retries, backpressure, fanout, and circuit breaking, exposes a **Dead-Letter Queue (DLQ)** + guarded replay control plane, and integrates natively with **Grok Build** via an official **MCP server** and optional **xAI Grok AI DLQ triage**.
 
 ---
 
-## Live Console Preview
+## Why HookGuard?
+
+Most open-source webhook tools focus on **outbound** customer notifications (Svix, Outpost) or ship under source-available licenses (Convoy ELv2, Hook0 SSPL). **HookGuard** is built for teams that **receive** mission-critical webhooks from third-party providers and AI workflows and refuse to lose a single event during deploys, traffic spikes, or downstream outages.
+
+- **Never lose a webhook:** Durable PostgreSQL write (with AES-256-GCM at-rest encryption) completes *before* publishing to Redis Streams and returning `202 Accepted`.
+- **Verify 7 providers once at the edge:** Spec-compliant signature + replay-window verification for **Stripe, GitHub, Shopify, Slack, Standard Webhooks (Svix/Resend/Clerk/OpenAI), Linear, and Generic HMAC** — with zero-downtime secret rotation.
+- **Verify ONE format internally:** Optional outbound **Standard Webhooks v1.0** signing (`webhook-id`, `webhook-timestamp`, `webhook-signature`) lets every internal service validate one standard header set.
+- **Try in 5 seconds, zero Docker required:** Single-binary `hookguard dev` runs a local webhook gateway, signature verifier, auto-retrying forwarder, and embedded live web inspector (`http://localhost:4040`).
+- **Built for SREs & AI Coding Agents:** Instant zero-key heuristic SRE triage + optional redacted LLM triage (xAI Grok, OpenAI, OpenRouter, Ollama) and a 12-tool **MCP server** for Claude Code, Cursor, OpenAI Codex, and Grok Build.
+
+| Capability | **HookGuard** | **Svix** | **Convoy** | **Hookdeck Outpost** |
+| --- | :---: | :---: | :---: | :---: |
+| **OSI Open Source License** | **MIT** | MIT | ELv2 (source-available) | Apache 2.0 |
+| **Primary Focus** | **Inbound Gateway** | Outbound SaaS | Inbound & Outbound | Outbound / Event Sinks |
+| **7-Provider Edge Signature Verification** | **Yes** | Outbound only | Yes | Outbound only |
+| **Unified Outbound Standard Webhooks Signing** | **Yes** | Yes | Yes | Yes |
+| **AES-256-GCM At-Rest Payload Encryption** | **Yes** | Enterprise | Enterprise | No |
+| **Zero-Dependency Local Dev Inspector (`hookguard dev`)** | **Yes** | CLI | CLI | No |
+| **Zero-Key SRE + Multi-LLM DLQ Triage & MCP Server** | **Yes** | No | No | No |
+
+See the full architectural breakdown in [How HookGuard Compares](docs/COMPARISON.md).
+
+---
+
+## Control Plane & Local Inspector Preview
 
 <table>
   <tr>
     <td width="50%">
-      <strong>Operations Dashboard</strong><br />
-      <img src="docs/assets/dashboard.png" alt="HookGuard Operations Dashboard" />
+      <strong>Unified Delivery Control Plane</strong><br />
+      <img src="docs/assets/dashboard.png" alt="HookGuard Delivery Control Plane Dashboard" />
     </td>
     <td width="50%">
-      <strong>Endpoint Explorer &amp; Delivery Timeline</strong><br />
+      <strong>Endpoint Explorer, Copy-as-cURL &amp; Replay</strong><br />
       <img src="docs/assets/endpoint-explorer.png" alt="HookGuard Endpoint Explorer" />
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <strong>DLQ Inbox — Grok AI Triage &amp; Safe Replay</strong><br />
-      <img src="docs/assets/dlq-inbox.png" alt="HookGuard DLQ Inbox with Diagnose with Grok" />
+      <strong>Interactive Webhook Playground</strong><br />
+      <img src="docs/assets/playground.png" alt="HookGuard Interactive Webhook Playground" />
+    </td>
+    <td width="50%">
+      <strong>DLQ Inbox — AI &amp; Local SRE Root-Cause Triage</strong><br />
+      <img src="docs/assets/dlq-inbox.png" alt="HookGuard DLQ Inbox with Triage" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Zero-Dependency Local Dev Inspector (<code>hookguard dev</code>)</strong><br />
+      <img src="docs/assets/local-dev-inspector.png" alt="HookGuard Local Dev Inspector UI" />
     </td>
     <td width="50%">
       <strong>Immutable Control-Plane Audit Trail</strong><br />
@@ -48,216 +82,175 @@ HookGuard accepts inbound webhooks, persists them durably in **PostgreSQL** befo
 
 ---
 
-## 60-Second Quickstart (Docker)
+## Quickstart — Choose Your Path
 
-Prerequisites: **Docker + Docker Compose**, `curl`, `jq`, `openssl`.
+### Path 1: 5-Second Local Dev Mode (Zero Docker, Zero Postgres, Zero Redis)
+
+Install the single-binary Go CLI (`cli/`) and start a local webhook gateway + live web inspector immediately:
 
 ```bash
-# 1. Clone
+go install github.com/dimbulg/HookGuard/cli/cmd/hookguard@latest
+
+# Start local ingress (:8080), Stripe signature verifier, forwarder, and embedded Web Inspector (:4040)
+hookguard dev \
+  --forward http://localhost:4000/webhooks \
+  --provider stripe \
+  --secret whsec_local_dev
+
+# In another terminal, fire a real cryptographically signed Stripe webhook
+hookguard trigger \
+  --url http://localhost:8080/i/payments \
+  --provider stripe \
+  --secret whsec_local_dev
+```
+
+Open **`http://localhost:4040`** to inspect live headers/payloads, copy any request as `curl`, or replay deliveries with one click. See [`cli/README.md`](cli/README.md) for all commands.
+
+### Path 2: 60-Second Self-Hosted Production Stack (Docker Compose)
+
+```bash
 git clone https://github.com/dimbulg/HookGuard.git
 cd HookGuard
 
-# 2. Generate strong local secrets (.env from .env.example)
+# Generate strong local secrets (.env from .env.example)
 ./scripts/dev/gen-secrets.sh --env-file .env
 
-# 3. Validate config and start the full stack
+# Validate configuration and boot PostgreSQL, Redis Streams, Ingress, Forwarder, Management & Cron
 ./scripts/dev/quickstart.sh --env-file .env
 ```
 
-Endpoints:
-- **Management UI / API:** `http://localhost:3000`
+- **Management Console & API:** `http://localhost:3000`
 - **Ingress Webhook Receiver:** `http://localhost:8080/i/{slug}`
+- **Prebuilt GHCR images (no local build):** `docker compose -f docker-compose.prod.yml --env-file .env up -d`
 
-Run the guided end-to-end walkthrough (verifies **ingest -> success -> retry -> DLQ -> replay -> test-delivery**):
+Run the automated end-to-end walkthrough (**ingest -> success -> retry -> DLQ -> replay -> test-delivery**):
 
 ```bash
 HOOKGUARD_API_KEY="$(grep '^HOOKGUARD_API_KEY=' .env | cut -d= -f2-)" \
   ./scripts/dev/e2e_walkthrough.sh
 ```
 
----
+### Path 3: Kubernetes (Helm) & Render
 
-## Using HookGuard with Grok Build (MCP + AI DLQ Triage)
-
-HookGuard ships with a first-class **Model Context Protocol (MCP)** stdio server ([`mcp/`](mcp/README.md)), an optional **xAI Grok DLQ Root-Cause Triage** module, and [`AGENTS.md`](AGENTS.md) so **Grok Build** (`xai-org/grok-build`) can inspect, diagnose, verify, and safely replay failed webhooks directly from your terminal.
-
-### 1. Build & Register the HookGuard MCP Server
-
-```bash
-cd mcp && npm ci && npm run build && cd ..
-
-grok mcp add hookguard \
-  -e HOOKGUARD_URL=http://localhost:3000 \
-  -e HOOKGUARD_API_KEY="$(grep '^HOOKGUARD_API_KEY=' .env | cut -d= -f2-)" \
-  -- node "$(pwd)/mcp/dist/index.js"
-
-grok mcp doctor hookguard
-```
-
-Verified `grok mcp doctor hookguard` output:
-
-```text
-  hookguard (stdio: node /path/to/HookGuard/mcp/dist/index.js)
-    ✓ command found (/usr/local/bin/node)
-    ✓ server started (0.0s)
-    ✓ handshake OK (protocol 2025-06-18)
-    ✓ 8 tools discovered
-
-Found 1 healthy, 0 failing.
-```
-
-### 2. Optional: Enable Grok AI DLQ Root-Cause Triage (`XAI_API_KEY`)
-
-AI diagnostics is **opt-in and disabled by default** (zero breaking changes when `XAI_API_KEY` is unset). To enable **Diagnose with Grok** in the Management UI and `hookguard_diagnose_dlq` in MCP, set in `.env`:
-
-```bash
-XAI_API_KEY=your-xai-api-key
-XAI_MODEL=grok-3-mini # optional override
-```
-
-**Security before LLM calls:** HookGuard's server-side sanitizer (`management/src/lib/dlqDiagnostics.ts`) strictly redacts `Authorization`, `Cookie`, `Stripe-Signature`, `X-HookGuard-Signature-*`, `X-Hub-Signature-*`, `X-Shopify-Hmac-*`, URL credentials, sensitive query parameters, and secret JSON keys/tokens, and caps payload excerpts (`2048 B`) before calling `https://api.x.ai/v1/chat/completions`.
-
-### 3. Example Terminal Triage Session in Grok Build
-
-```text
-> grok "Check HookGuard DLQ for failed payments webhooks, diagnose the root cause, verify target health, and replay if safe."
-
-1. Grok calls hookguard_health()
-   -> Management ready, 1 failure in DLQ (queue_lag=0, dlq_depth=1).
-
-2. Grok calls hookguard_list_dlq(endpoint="payments", replayable_only=true)
-   -> Found delivery 0e4388ab-... (reason: max_retries_exceeded_initial_delivery).
-
-3. Grok calls hookguard_diagnose_dlq(delivery_id="0e4388ab-...")
-   -> xAI Grok (redacted 3 headers, 412B sent):
-      category: "upstream_5xx" | safe_to_replay: true
-      root_cause: "Downstream receiver returned HTTP 503 during brief deployment window."
-
-4. Grok calls hookguard_replay_delivery(delivery_id="0e4388ab-...")
-   -> Dry-run safety check returned (confirm=false by default).
-
-5. After confirmation, Grok calls hookguard_replay_delivery(delivery_id="0e4388ab-...", confirm=true)
-   -> HTTP 202 QUEUED through HookGuard's guarded Redis Streams replay path.
-```
-
-See [`mcp/README.md`](mcp/README.md) for all 8 MCP tools and safety annotations.
+- **Kubernetes Helm Chart:** [`deploy/helm/hookguard/`](deploy/helm/hookguard/README.md) (HPA, readiness/liveness probes, Prometheus annotations)
+- **One-Click Render Blueprint:** [`render.yaml`](render.yaml)
+- **Grafana + Prometheus:** [`monitoring/grafana/hookguard-dashboard.json`](monitoring/grafana/hookguard-dashboard.json) & [`monitoring/prometheus/hookguard-alerts.rules.yml`](monitoring/prometheus/hookguard-alerts.rules.yml)
 
 ---
 
 ## Architecture
 
-```text
-External Producer (Stripe, GitHub, Shopify, AI Agent)
-   |
-   | POST /i/{slug}  (HMAC + IP/CIDR + content-type + rate limits)
-   v
-[ingress (Go)] -----> PostgreSQL (durable source of truth + AES-256-GCM payloads)
-   |                         ^
-   | Redis Stream            |
-   | (events_queue)          +---> [management (Next.js 15 UI/API + RBAC + Audit)]
-   v                         |            |
-[forwarder (Go)] ------------+            +---> xAI Grok API (optional redacted DLQ triage)
-   |  |                      |            ^
-   |  +--> Target Endpoints  |            |
-   |       (SSRF guard,      |      [mcp/ (@hookguard/mcp-server)] <--- Grok Build CLI
-   |        fanout, CB)      |
-   +--> Redis ZSET (retries) +---> [cron (Go retention & partition cleanup)]
-   +--> Redis Stream (events_dlq)
+```mermaid
+flowchart LR
+  P["Producers<br/>Stripe · GitHub · Shopify · Slack<br/>Std Webhooks · Linear · AI Agents"] -->|"POST /i/{slug}"| I["ingress (Go)<br/>7-Provider Sig Check · Rate Limit<br/>AES-256-GCM Encrypt"]
+  I -->|"1. Durable Write (before 202)"| PG[("PostgreSQL 15+<br/>Daily Payload Partitions<br/>Deliveries &amp; Audit Log")]
+  I -->|"2. Compact Event Ref"| RS[("Redis Streams<br/>events_queue")]
+  RS --> F["forwarder (Go)<br/>SSRF Guard · Std Webhooks Sign<br/>Fanout · Circuit Breaker"]
+  F -->|"HTTP + webhook-signature"| T["Your Services<br/>(Primary + Fanout Targets)"]
+  F -->|"Exponential Backoff + Jitter"| RZ[("Redis ZSET<br/>deliveries_retry_zset")]
+  F -->|"Terminal Failures"| DLQ[("Redis Stream<br/>events_dlq")]
+  M["management (Next.js 15)<br/>Control Plane UI · RBAC API<br/>Playground · SRE/AI Triage"] <--> PG
+  M <--> RS
+  M <--> DLQ
+  MCP["MCP Server + CLI<br/>Claude Code · Cursor · Codex · Grok"] <--> M
+  C["cron (Go)<br/>Partition &amp; Audit Retention"] --> PG
 ```
 
-| Service / Package | Language | Responsibility |
+---
+
+## Verify HookGuard Webhooks in 3 Lines
+
+HookGuard verifies inbound provider signatures at the edge and optionally re-signs outbound deliveries with **Standard Webhooks v1.0** (`webhook-id`, `webhook-timestamp`, `webhook-signature`).
+
+**TypeScript / Node / Cloudflare Workers / Vercel Edge** ([`sdk/typescript`](sdk/typescript/README.md)):
+
+```ts
+import { verifyStandardWebhook } from '@hugart/hookguard-client';
+
+const verified = await verifyStandardWebhook(rawBody, req.headers, process.env.HOOKGUARD_OUTBOUND_SECRET!);
+```
+
+**Go `net/http` Middleware** ([`sdk/go`](sdk/go/README.md)):
+
+```go
+verify := hookguard.VerifyMiddleware([]string{os.Getenv("HOOKGUARD_OUTBOUND_SECRET")}, 5*time.Minute, 2<<20)
+http.Handle("/webhooks", verify(myWebhookHandler))
+```
+
+**Python / FastAPI / Flask** ([`sdk/python`](sdk/python/README.md)):
+
+```python
+from hookguard import verify_standard_webhook
+
+verified = verify_standard_webhook(raw_body, request.headers, os.environ["HOOKGUARD_OUTBOUND_SECRET"])
+```
+
+See [Provider Verification & Outbound Signing Guide](docs/PROVIDERS.md) for all 7 supported providers and key-rotation grace windows.
+
+---
+
+## Universal MCP Server & AI/Heuristic DLQ Triage
+
+HookGuard ships with a **12-tool Model Context Protocol (MCP) server** ([`mcp/`](mcp/README.md)) so AI coding agents can inspect webhook health, diagnose DLQ failures, pause misbehaving endpoints, and replay single deliveries with mandatory `confirm: true` dry-run safety checks.
+
+### Works With Every Major AI Coding Agent
+
+```bash
+cd mcp && npm ci && npm run build && cd ..
+
+# Claude Code
+claude mcp add hookguard -e HOOKGUARD_URL=http://localhost:3000 -e HOOKGUARD_API_KEY="$KEY" -- node "$(pwd)/mcp/dist/index.js"
+
+# Grok Build
+grok mcp add hookguard -e HOOKGUARD_URL=http://localhost:3000 -e HOOKGUARD_API_KEY="$KEY" -- node "$(pwd)/mcp/dist/index.js"
+```
+
+Ready-to-paste JSON/TOML configs for **Cursor**, **OpenAI Codex**, and **Claude Desktop** are in [`mcp/README.md`](mcp/README.md).
+
+### Zero-Key SRE Triage + Any OpenAI-Compatible LLM
+
+- **Works out of the box with zero API keys:** Click **Diagnose** in the DLQ Inbox or call `hookguard dlq diagnose <id> --mode auto` for instant local SRE root-cause classification (5xx outages, 401/403 signature mismatches, 429 rate limits, SSRF blocks, DNS/timeout errors, replay safety verdict).
+- **Optional LLM Deep Triage:** Set `XAI_API_KEY` (xAI Grok), `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or `HOOKGUARD_AI_API_KEY` + `HOOKGUARD_AI_BASE_URL` (including local **Ollama**). Server-side redaction (`management/src/lib/dlqDiagnostics.ts`) strictly strips `Authorization`, `Cookie`, webhook signatures, URL credentials, query tokens, and secret JSON fields before any external LLM call.
+
+---
+
+## Measured Hot-Path Benchmarks
+
+Measured on Apple M2 (`darwin/arm64`, Go 1.26) — reproduce anytime with `go test -bench=. -benchmem`:
+
+| Component | Operation | Latency | Throughput / Core |
+| --- | --- | ---: | ---: |
+| `ingress` | Stripe signature verification (`t=...,v1=...` + replay check) | `724 ns/op` | ~1.38M ops/sec |
+| `ingress` | Standard Webhooks v1 verification (`whsec_` + replay check) | `871 ns/op` | ~1.15M ops/sec |
+| `ingress` | AES-256-GCM encryption (4 KiB JSON payload) | `4,798 ns/op` | **853.7 MB/s** |
+| `ingress` | Local fallback rate limiter (per-slug + per-IP) | `102 ns/op` | ~9.83M ops/sec |
+| `forwarder` | Outbound Standard Webhooks v1 signing | `876 ns/op` | ~1.14M ops/sec |
+| `forwarder` | SSRF host policy check | `153 ns/op` | ~6.53M ops/sec |
+
+See [Hot-Path Benchmarks](docs/BENCHMARKS.md), [Load Testing Guide](docs/LOAD_TESTING.md), and [Sizing Guide](docs/SIZING_GUIDE.md).
+
+---
+
+## Repository Packages
+
+| Package | Stack | Role |
 | --- | --- | --- |
-| [`ingress/`](ingress) | Go 1.24+ | Validates endpoint policies, encrypts payloads/headers (AES-256-GCM), persists durably to PostgreSQL, publishes compact references to Redis Streams, runs recovery worker. |
-| [`forwarder/`](forwarder) | Go 1.24+ | Consumes `events_queue`, enforces SSRF guards and circuit breakers, fans out to multiple targets, schedules exponential retries, writes terminal failures to `events_dlq`, exports Prometheus metrics. |
-| [`cron/`](cron) | Go 1.24+ | Drops expired daily payload partitions (`event_payloads_*`) and prunes old audit records based on retention policy. |
-| [`management/`](management) | Next.js 15 / TS | Operations console (Dashboard, Endpoint Explorer, DLQ Inbox, Audit Trail), RBAC/multi-tenant REST API, guarded replay admission, optional xAI Grok DLQ triage. |
-| [`mcp/`](mcp/README.md) | TypeScript | Stdio MCP server (`@hookguard/mcp-server`) exposing 6 read-only and 2 single-item `confirm: true`-guarded mutating tools for Grok Build and AI agents. |
-| [`sdk/typescript/`](sdk/typescript/README.md) | TypeScript | Typed client (`@hugart/hookguard-client`) covering ingress, endpoints, events, deliveries, DLQ, diagnostics, dashboard, and audit endpoints. |
+| [`ingress/`](ingress) | Go 1.24+ | Edge HTTP receiver, 7-provider signature & replay verification, policy engine, AES-256-GCM encryption, durable PostgreSQL write, Redis Streams publish, recovery worker |
+| [`forwarder/`](forwarder) | Go 1.24+ | Async delivery worker, SSRF guard, Standard Webhooks outbound signing, multi-target fanout, circuit breaker, exponential ZSET retries, DLQ, Prometheus metrics |
+| [`cron/`](cron) | Go 1.24+ | Daily payload partition retention (`event_payloads_*`) & audit pruning |
+| [`management/`](management) | Next.js 15 / TS | Unified Control Plane UI (Dashboard, Endpoint Explorer, Playground, DLQ Inbox, Audit Trail), RBAC/multi-tenant API, guarded replay, SRE & LLM DLQ triage |
+| [`cli/`](cli/README.md) | Go 1.24+ | Zero-dependency `hookguard` CLI (`dev` local inspector, `trigger`, `verify`, `status`, `endpoints`, `events`, `dlq`) |
+| [`mcp/`](mcp/README.md) | TypeScript | Universal 12-tool stdio MCP server for Claude Code, Cursor, Codex, Claude Desktop, and Grok Build |
+| [`sdk/typescript/`](sdk/typescript/README.md) | TypeScript | Runtime-agnostic Web Crypto Standard Webhooks verifier & typed client |
+| [`sdk/go/`](sdk/go/README.md) | Go 1.24+ | Zero-dependency Go client & `net/http` `VerifyMiddleware` |
+| [`sdk/python/`](sdk/python/README.md) | Python 3.10+ | Zero-dependency Python client & Standard Webhooks verifier |
+| [`deploy/helm/hookguard/`](deploy/helm/hookguard/README.md) | Helm / K8s | Production Kubernetes chart with HPA, probes, and Prometheus scrape config |
 
 ---
 
-## Capabilities
+## Documentation & Security
 
-| Area | Features in `v0.1.0` |
-| --- | --- |
-| **Ingest & Policies** | Durable-first PostgreSQL write before `202`, HMAC verification with key-rotation grace window, IP/CIDR allowlists, method & content-type allowlists, payload caps, per-slug/per-IP rate limiting, backlog shedding |
-| **Delivery & Resilience** | At-least-once async forwarding, multi-target fanout with per-target attempt tracking, per-endpoint circuit breaker, exponential backoff with jitter via Redis ZSET, Dead-Letter Queue (`events_dlq`), guarded single & bulk replay |
-| **Security & Multi-Tenancy** | AES-256-GCM encryption at rest, SSRF host/DNS/private-range protection, permission-based RBAC + endpoint-slug scoping (`HOOKGUARD_AUTH_KEYS_JSON`), CSRF protection for cookie sessions, immutable audit log |
-| **AI & Developer DX** | Native **Grok Build MCP server** (`mcp/`), opt-in **Grok AI DLQ diagnostics** with strict secret redaction, **OpenAPI 3.1.0** contract (`openapi/hookguard.v1.yaml`), typed **TypeScript SDK**, `AGENTS.md`, provider webhook playground (`generic`, `stripe`, `github`, `shopify`, `agent`) |
-| **Operations & Quality** | `/livez`, `/readyz`, `/healthz`, `/api/readyz` probes, Prometheus alerts ([`monitoring/prometheus/`](monitoring/prometheus/hookguard-alerts.rules.yml)), sizing/config/ops runbooks, strict preflight validator, full CI + Docker Compose smoke E2E |
-
-See [Delivery Invariants](docs/DELIVERY_INVARIANTS.md) and [Operations Runbook](docs/OPERATIONS_RUNBOOK.md) for architectural guarantees.
-
----
-
-## Developer Playground & SDK
-
-Send signed test webhooks using built-in provider templates (`generic`, `stripe`, `github`, `shopify`, `agent`):
-
-```bash
-# AI agent workflow webhook with HookGuard HMAC signature
-./scripts/dev/webhook_sender.sh \
-  --slug "<endpoint-slug>" \
-  --provider agent \
-  --secret "<endpoint-hmac-secret>"
-
-# Stripe-style envelope and signature
-./scripts/dev/webhook_sender.sh \
-  --slug "<endpoint-slug>" \
-  --provider stripe \
-  --secret "<endpoint-hmac-secret>"
-```
-
-- OpenAPI 3.1 contract: [`openapi/hookguard.v1.yaml`](openapi/hookguard.v1.yaml)
-- TypeScript SDK: [`sdk/typescript/README.md`](sdk/typescript/README.md)
-- Developer DX guide: [`docs/DX_GUIDE.md`](docs/DX_GUIDE.md)
-- Configuration & presets (`small`, `medium`, `large`): [`docs/CONFIG_GUIDE.md`](docs/CONFIG_GUIDE.md), [`docs/SIZING_GUIDE.md`](docs/SIZING_GUIDE.md)
-
----
-
-## Local Development (Without Full Docker)
-
-Toolchain: **Go 1.24+**, **Node.js 22+**, **npm 10+**, **PostgreSQL 15+**, **Redis 7+**.
-
-```bash
-docker compose up -d postgres redis
-
-# Run each component in its own terminal
-(cd ingress && go run main.go)
-(cd forwarder && go run main.go)
-(cd cron && go run main.go)
-(cd management && npm ci && npm run dev)
-```
-
-Full validation suite (matches GitHub Actions CI):
-
-```bash
-./scripts/security/scan_secrets.sh
-./scripts/ci/check_english_only.sh
-./scripts/ci/check_docs_links.sh
-(cd ingress && go vet ./... && go test ./...)
-(cd forwarder && go vet ./... && go test ./...)
-(cd cron && go vet ./... && go test ./...)
-(cd management && npm ci && npm run lint && npm test && npm run build && npm audit --omit=dev && npm audit --audit-level=high)
-(cd sdk/typescript && npm ci && npm run typecheck && npm run build)
-(cd mcp && npm ci && npm run typecheck && npm run build && npm test && npm audit --omit=dev)
-SMOKE_MODE=quick ./scripts/ci/compose_smoke.sh
-```
-
----
-
-## Roadmap (`v0.1.0` -> `v0.2.0`)
-
-- [x] **`v0.1.0`** — Durable Go ingress/forwarder/cron, Next.js 15 Management UI & RBAC API, OpenAPI 3.1.0, TypeScript SDK, HookGuard MCP Server for Grok Build, opt-in xAI Grok DLQ triage, full CI + Compose smoke gates.
-- [ ] **`v0.2.0`** — Prebuilt multi-arch GHCR Docker images & Homebrew tap for `hookguard-mcp`, native Go & Python SDKs generated from OpenAPI, one-click signature verifier presets (Stripe/GitHub/Shopify/Svix), OIDC/SSO login for multi-tenant teams, and packaged Grok Build plugin bundle.
-
----
-
-## Open Source & Security
-
-- License: [MIT](LICENSE)
-- Security Policy & Vulnerability Disclosure: [SECURITY.md](SECURITY.md)
-- Contributing Guide: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Code of Conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
-- Changelog: [CHANGELOG.md](CHANGELOG.md)
-- Releasing Process: [`docs/RELEASING.md`](docs/RELEASING.md)
+- Architecture & Guarantees: [Delivery Invariants](docs/DELIVERY_INVARIANTS.md) · [Provider Verification](docs/PROVIDERS.md) · [Comparison](docs/COMPARISON.md)
+- Operations: [Operations Runbook](docs/OPERATIONS_RUNBOOK.md) · [Configuration Guide](docs/CONFIG_GUIDE.md) · [Sizing Guide](docs/SIZING_GUIDE.md) · [Benchmarks](docs/BENCHMARKS.md)
+- Developer DX: [OpenAPI 3.1.0 Spec](openapi/hookguard.v1.yaml) · [DX Guide](docs/DX_GUIDE.md) · [CLI Guide](cli/README.md) · [AGENTS.md](AGENTS.md)
+- Governance: [MIT License](LICENSE) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Changelog](CHANGELOG.md) · [Releasing](docs/RELEASING.md)

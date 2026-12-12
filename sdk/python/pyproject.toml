@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hookguard-sdk"
+version = "0.2.0"
+description = "Zero-dependency Python SDK and Standard Webhooks verifier for HookGuard"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["hookguard", "webhooks", "standard-webhooks", "dlq", "gateway"]
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["hookguard*"]

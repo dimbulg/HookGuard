@@ -1,0 +1,11 @@
+{
+  "type": "invoice.paid",
+  "timestamp": "__TIMESTAMP_ISO__",
+  "data": {
+    "id": "inv___EVENT_ID__",
+    "customer_id": "cus_hookguard_demo",
+    "amount_cents": 4900,
+    "currency": "USD",
+    "status": "paid"
+  }
+}

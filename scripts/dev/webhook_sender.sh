@@ -8,7 +8,7 @@ Usage:
 
 Options:
   --slug <value>                Endpoint slug for POST /i/{slug} (required)
-  --provider <value>            generic|stripe|github|shopify|agent (default: generic)
+  --provider <value>            generic|stripe|github|shopify|slack|standard_webhooks|linear|agent (default: generic)
   --ingress-url <value>         Ingress base URL (default: http://localhost:8080)
   --secret <value>              HMAC secret used to generate signature headers
   --signature-header <value>    Override signature header name
@@ -21,11 +21,14 @@ Options:
 Notes:
   - For HMAC-protected endpoints, pass the same secret configured on endpoint.
   - Provider presets set extra headers and signature formats:
-      stripe : Stripe-Signature: t=<ts>,v1=<hex>
-      github : X-Hub-Signature-256: sha256=<hex>
-      shopify: X-Shopify-Hmac-SHA256: <hex> (HookGuard-compatible)
-      agent  : X-HookGuard-Signature-256: sha256=<hex> + X-Agent-Event / X-Agent-Run-Id
-      generic: X-HookGuard-Signature-256: sha256=<hex>
+      stripe           : Stripe-Signature: t=<ts>,v1=<hex>
+      github           : X-Hub-Signature-256: sha256=<hex>
+      shopify          : X-Shopify-Hmac-Sha256: <base64>
+      slack            : X-Slack-Signature: v0=<hex> + X-Slack-Request-Timestamp
+      standard_webhooks: webhook-id + webhook-timestamp + webhook-signature: v1,<base64>
+      linear           : Linear-Signature: <hex>
+      agent            : X-HookGuard-Signature-256: sha256=<hex> + X-Agent-Event / X-Agent-Run-Id
+      generic          : X-HookGuard-Signature-256: sha256=<hex>
 USAGE
 }
 
@@ -123,7 +126,7 @@ if [[ -z "$slug" ]]; then
 fi
 
 case "$provider" in
-  generic|stripe|github|shopify|agent)
+  generic|stripe|github|shopify|slack|standard_webhooks|linear|agent)
     ;;
   *)
     echo "Invalid provider: $provider" >&2
@@ -158,6 +161,15 @@ if [[ -z "$event_type" ]]; then
     shopify)
       event_type="orders/create"
       ;;
+    slack)
+      event_type="event_callback"
+      ;;
+    standard_webhooks)
+      event_type="invoice.paid"
+      ;;
+    linear)
+      event_type="Issue.create"
+      ;;
     agent)
       event_type="agent.workflow.completed"
       ;;
@@ -181,6 +193,15 @@ else
       ;;
     shopify)
       template_path="${repo_root}/config/playground/templates/shopify.orders_create.json"
+      ;;
+    slack)
+      template_path="${repo_root}/config/playground/templates/slack.event_callback.json"
+      ;;
+    standard_webhooks)
+      template_path="${repo_root}/config/playground/templates/standard_webhooks.invoice_paid.json"
+      ;;
+    linear)
+      template_path="${repo_root}/config/playground/templates/linear.issue_create.json"
       ;;
     agent)
       template_path="${repo_root}/config/playground/templates/agent.workflow.completed.json"
@@ -219,12 +240,43 @@ if [[ -n "$secret" ]]; then
       extra_headers+=("X-GitHub-Event: ${event_type}" "X-GitHub-Delivery: ${event_id}")
       ;;
     shopify)
-      signature_value="$(hmac_hex "$secret" "$payload")"
-      [[ -z "$signature_header" ]] && signature_header="X-Shopify-Hmac-SHA256"
+      signature_value="$(hmac_b64 "$secret" "$payload")"
+      [[ -z "$signature_header" ]] && signature_header="X-Shopify-Hmac-Sha256"
       extra_headers+=(
         "X-Shopify-Topic: ${event_type}"
         "X-Shopify-Shop-Domain: playground.myshopify.com"
-        "X-Shopify-Hmac-SHA256-Base64: $(hmac_b64 "$secret" "$payload")"
+      )
+      ;;
+    slack)
+      slack_base="v0:${unix_ts}:${payload}"
+      signature_value="v0=$(hmac_hex "$secret" "$slack_base")"
+      [[ -z "$signature_header" ]] && signature_header="X-Slack-Signature"
+      extra_headers+=(
+        "X-Slack-Request-Timestamp: ${unix_ts}"
+      )
+      ;;
+    standard_webhooks)
+      sw_msg_id="msg_${event_id}"
+      sw_base="${sw_msg_id}.${unix_ts}.${payload}"
+      if [[ "$secret" == whsec_* ]]; then
+        sw_raw_secret="${secret#whsec_}"
+        sw_sig="$(printf '%s' "$sw_base" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$(printf '%s' "$sw_raw_secret" | openssl base64 -d -A | od -An -vtx1 | tr -d ' \n')" -binary | openssl base64 -A)"
+      else
+        sw_sig="$(hmac_b64 "$secret" "$sw_base")"
+      fi
+      signature_value="v1,${sw_sig}"
+      [[ -z "$signature_header" ]] && signature_header="webhook-signature"
+      extra_headers+=(
+        "webhook-id: ${sw_msg_id}"
+        "webhook-timestamp: ${unix_ts}"
+      )
+      ;;
+    linear)
+      signature_value="$(hmac_hex "$secret" "$payload")"
+      [[ -z "$signature_header" ]] && signature_header="Linear-Signature"
+      extra_headers+=(
+        "Linear-Event: Issue"
+        "Linear-Delivery: ${event_id}"
       )
       ;;
     agent)

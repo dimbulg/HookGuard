@@ -111,6 +111,9 @@ export interface Endpoint {
   fanout_target_count?: number;
   is_active: boolean;
   hmac_enabled: boolean;
+  ingress_provider?: "generic" | "stripe" | "github" | "shopify" | "slack" | "standard_webhooks" | "linear";
+  ingress_timestamp_tolerance_sec?: number | null;
+  outbound_signing_enabled?: boolean;
   ingress_signature_header: string | null;
   ingress_hmac_previous_active?: boolean;
   ingress_hmac_secret_previous_expires_at?: string | null;
@@ -162,7 +165,7 @@ export interface DLQItem {
 }
 
 export interface DLQDiagnosisPayload {
-  provider: "xai";
+  provider: "xai" | "openai" | "openrouter" | "openai-compatible" | "heuristic";
   model: string;
   delivery_id: string | null;
   event_id: string;

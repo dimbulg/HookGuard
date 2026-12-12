@@ -228,10 +228,22 @@ paths:
                       items:
                         type: string
                         format: uri
+                ingress_provider:
+                  type: string
+                  enum: [generic, stripe, github, shopify, slack, standard_webhooks, linear]
+                  default: generic
+                ingress_timestamp_tolerance_sec:
+                  type: integer
+                  minimum: 5
+                  maximum: 86400
+                  default: 300
                 ingress_hmac_secret:
                   type: string
                 ingress_signature_header:
                   type: string
+                outbound_signing_secret:
+                  type: string
+                  description: Optional Standard Webhooks v1.0 signing secret (e.g. whsec_...) encrypted at rest.
                 ingress_ip_allowlist:
                   oneOf:
                     - type: string
@@ -287,6 +299,138 @@ paths:
                 $ref: '#/components/schemas/Error'
         '429':
           description: Rate limited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/endpoints/{id}:
+    get:
+      tags: [Endpoints]
+      summary: Get a single endpoint by ID
+      operationId: getEndpoint
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EndpointID'
+      responses:
+        '200':
+          description: Endpoint details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Endpoint'
+        '404':
+          description: Endpoint not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    patch:
+      tags: [Endpoints]
+      summary: Update endpoint target, active state, provider verification, outbound signing, or policies
+      operationId: updateEndpoint
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EndpointID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_url:
+                  type: string
+                  format: uri
+                is_active:
+                  type: boolean
+                fanout_target_urls:
+                  oneOf:
+                    - type: string
+                    - type: array
+                      items:
+                        type: string
+                        format: uri
+                ingress_provider:
+                  type: string
+                  enum: [generic, stripe, github, shopify, slack, standard_webhooks, linear]
+                ingress_timestamp_tolerance_sec:
+                  type: integer
+                  minimum: 5
+                  maximum: 86400
+                ingress_hmac_secret:
+                  type: string
+                  nullable: true
+                ingress_signature_header:
+                  type: string
+                  nullable: true
+                outbound_signing_secret:
+                  type: string
+                  nullable: true
+                delivery_circuit_breaker_threshold:
+                  type: integer
+                  minimum: 0
+                  maximum: 10000
+                delivery_circuit_breaker_open_seconds:
+                  type: integer
+                  minimum: 1
+                  maximum: 86400
+      responses:
+        '200':
+          description: Endpoint updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Endpoint'
+        '400':
+          description: Validation failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Endpoint not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [Endpoints]
+      summary: Delete an endpoint and cascade its retained events
+      operationId: deleteEndpoint
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EndpointID'
+      responses:
+        '200':
+          description: Endpoint deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted, id, slug]
+                properties:
+                  deleted:
+                    type: boolean
+                  id:
+                    type: string
+                    format: uuid
+                  slug:
+                    type: string
+        '403':
+          description: Permission denied or scoped key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Endpoint not found
           content:
             application/json:
               schema:
@@ -959,6 +1103,13 @@ components:
           format: date-time
         hmac_enabled:
           type: boolean
+        ingress_provider:
+          type: string
+          enum: [generic, stripe, github, shopify, slack, standard_webhooks, linear]
+        ingress_timestamp_tolerance_sec:
+          type: integer
+        outbound_signing_enabled:
+          type: boolean
         ingress_hmac_previous_active:
           type: boolean
         ingress_hmac_secret_previous_expires_at:
@@ -1447,7 +1598,7 @@ components:
           type: boolean
         provider:
           type: string
-          enum: [xai]
+          enum: [xai, openai, openrouter, openai-compatible, heuristic]
         model:
           type: string
           nullable: true
@@ -1464,13 +1615,17 @@ components:
           type: string
         dlq_error:
           type: string
+        mode:
+          type: string
+          enum: [ai, heuristic, auto]
+          default: ai
     DlqDiagnosisResponse:
       type: object
       required: [provider, model, event_id, endpoint_slug, diagnosis, redaction]
       properties:
         provider:
           type: string
-          enum: [xai]
+          enum: [xai, openai, openrouter, openai-compatible, heuristic]
         model:
           type: string
         delivery_id:

@@ -1,0 +1,45 @@
+{{- if .Values.ingressService.autoscaling.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "hookguard.fullname" . }}-ingress
+  labels:
+    {{- include "hookguard.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "hookguard.fullname" . }}-ingress
+  minReplicas: {{ .Values.ingressService.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.ingressService.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.ingressService.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- if .Values.forwarder.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "hookguard.fullname" . }}-forwarder
+  labels:
+    {{- include "hookguard.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "hookguard.fullname" . }}-forwarder
+  minReplicas: {{ .Values.forwarder.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.forwarder.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.forwarder.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}

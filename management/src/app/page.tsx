@@ -1,5 +1,5 @@
-import { Dashboard } from "@/components/hookguard/Dashboard";
+import { DashboardHome } from "@/components/console/DashboardHome";
 
 export default function Page() {
-  return <Dashboard />;
+  return <DashboardHome />;
 }

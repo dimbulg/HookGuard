@@ -1,0 +1,108 @@
+{
+  "title": "HookGuard — Webhook Gateway & Delivery SLOs",
+  "uid": "hookguard-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["hookguard", "webhooks", "sre"],
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Ingress Webhook Rate by Outcome (req/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(hookguard_ingress_webhooks_total[1m]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Forwarder Deliveries Rate by Outcome (req/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (status) (rate(hookguard_forwarder_deliveries_total[1m]))",
+          "legendFormat": "{{status}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Outbound Delivery Latency (p50 / p95 / p99)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(hookguard_forwarder_forward_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(hookguard_forwarder_forward_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(hookguard_forwarder_forward_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Queue Lag, Pending, Retry & DLQ Depth",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "expr": "max(hookguard_forwarder_group_lag)",
+          "legendFormat": "stream_lag"
+        },
+        {
+          "expr": "max(hookguard_forwarder_group_pending)",
+          "legendFormat": "stream_pending"
+        },
+        {
+          "expr": "max(hookguard_forwarder_retry_queue_depth)",
+          "legendFormat": "retry_zset_depth"
+        },
+        {
+          "expr": "max(hookguard_forwarder_dlq_depth)",
+          "legendFormat": "dlq_depth"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Edge Policy & Signature Rejections (req/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "expr": "sum by (reason) (rate(hookguard_ingress_endpoint_policy_rejections_total[5m]))",
+          "legendFormat": "{{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Circuit Breaker Trips & Open Deferrals",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        {
+          "expr": "sum(rate(hookguard_forwarder_endpoint_circuit_breaker_trips_total[5m]))",
+          "legendFormat": "cb_trips/s"
+        },
+        {
+          "expr": "sum(rate(hookguard_forwarder_endpoint_circuit_breaker_open_total[5m]))",
+          "legendFormat": "cb_open_deferrals/s"
+        }
+      ]
+    }
+  ]
+}

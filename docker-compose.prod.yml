@@ -1,0 +1,109 @@
+# Production Docker Compose using prebuilt multi-arch GHCR images (no local build required).
+# Usage:
+#   ./scripts/dev/gen-secrets.sh --env-file .env
+#   docker compose -f docker-compose.prod.yml --env-file .env up -d
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hookguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-hookguard}
+    volumes:
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hookguard} -d ${POSTGRES_DB:-hookguard}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  ingress:
+    image: ghcr.io/dimbulg/hookguard-ingress:${HOOKGUARD_VERSION:-latest}
+    restart: unless-stopped
+    ports:
+      - "${INGRESS_PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      REDIS_URL: redis:6379
+      DATABASE_URL: postgres://${POSTGRES_USER:-hookguard}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hookguard}?sslmode=disable
+      HOOKGUARD_ENCRYPTION_KEY: ${HOOKGUARD_ENCRYPTION_KEY:?HOOKGUARD_ENCRYPTION_KEY must be set}
+      INGRESS_RATE_LIMIT_PER_SLUG_RPS: ${INGRESS_RATE_LIMIT_PER_SLUG_RPS:-100}
+      INGRESS_RATE_LIMIT_PER_IP_RPS: ${INGRESS_RATE_LIMIT_PER_IP_RPS:-200}
+      INGRESS_MAX_PAYLOAD_BYTES: ${INGRESS_MAX_PAYLOAD_BYTES:-2097152}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  forwarder:
+    image: ghcr.io/dimbulg/hookguard-forwarder:${HOOKGUARD_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      REDIS_URL: redis:6379
+      DATABASE_URL: postgres://${POSTGRES_USER:-hookguard}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hookguard}?sslmode=disable
+      HOOKGUARD_ENCRYPTION_KEY: ${HOOKGUARD_ENCRYPTION_KEY:?HOOKGUARD_ENCRYPTION_KEY must be set}
+      FORWARDER_STREAM_CONCURRENCY: ${FORWARDER_STREAM_CONCURRENCY:-32}
+      FORWARDER_MAX_RETRIES: ${FORWARDER_MAX_RETRIES:-5}
+      FORWARDER_ENDPOINT_RPS: ${FORWARDER_ENDPOINT_RPS:-50}
+      FORWARDER_SSRF_ALLOWLIST_HOSTS: ${FORWARDER_SSRF_ALLOWLIST_HOSTS:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  management:
+    image: ghcr.io/dimbulg/hookguard-management:${HOOKGUARD_VERSION:-latest}
+    restart: unless-stopped
+    ports:
+      - "${MANAGEMENT_PORT:-3000}:3000"
+    environment:
+      REDIS_URL: redis:6379
+      DATABASE_URL: postgres://${POSTGRES_USER:-hookguard}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hookguard}?sslmode=disable
+      HOOKGUARD_API_KEY: ${HOOKGUARD_API_KEY:?HOOKGUARD_API_KEY must be set}
+      HOOKGUARD_SESSION_SECRET: ${HOOKGUARD_SESSION_SECRET:?HOOKGUARD_SESSION_SECRET must be set}
+      HOOKGUARD_ENCRYPTION_KEY: ${HOOKGUARD_ENCRYPTION_KEY:?HOOKGUARD_ENCRYPTION_KEY must be set}
+      HOOKGUARD_READONLY_API_KEY: ${HOOKGUARD_READONLY_API_KEY:-}
+      HOOKGUARD_AUTH_KEYS_JSON: ${HOOKGUARD_AUTH_KEYS_JSON:-}
+      XAI_API_KEY: ${XAI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      HOOKGUARD_AI_API_KEY: ${HOOKGUARD_AI_API_KEY:-}
+      HOOKGUARD_AI_BASE_URL: ${HOOKGUARD_AI_BASE_URL:-}
+      HOOKGUARD_AI_MODEL: ${HOOKGUARD_AI_MODEL:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  cron:
+    image: ghcr.io/dimbulg/hookguard-cron:${HOOKGUARD_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-hookguard}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hookguard}?sslmode=disable
+      HOOKGUARD_RETENTION_DAYS: ${HOOKGUARD_RETENTION_DAYS:-7}
+      HOOKGUARD_AUDIT_RETENTION_DAYS: ${HOOKGUARD_AUDIT_RETENTION_DAYS:-180}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:

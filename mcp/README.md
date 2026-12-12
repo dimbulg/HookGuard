@@ -1,64 +1,90 @@
 # HookGuard MCP Server (`@hookguard/mcp-server`)
 
-Model Context Protocol (MCP) stdio server for [HookGuard](../README.md). Designed for **Grok Build** (`xai-org/grok-build`) and MCP-compatible coding agents to inspect webhook health, triage Dead-Letter Queue (DLQ) incidents, diagnose root causes via xAI Grok API, and safely replay single deliveries directly from the terminal.
+Universal **Model Context Protocol (MCP)** stdio server for HookGuard — works with **Claude Code**, **Cursor**, **OpenAI Codex**, **Claude Desktop**, **Windsurf**, and **Grok Build**.
 
-## Build & Test
+Inspect webhook health, list endpoints and events, triage Dead-Letter Queue (DLQ) failures with local SRE heuristics or any OpenAI-compatible AI model, and safely replay or pause endpoints directly from your coding agent.
+
+## Build
 
 ```bash
 cd mcp
 npm ci
 npm run build
-npm test
 ```
 
-## Configuration
+## Register with Your AI Coding Agent
 
-| Environment Variable | Required | Default | Description |
-| --- | --- | --- | --- |
-| `HOOKGUARD_URL` | No | `http://localhost:3000` | HookGuard Management API base URL |
-| `HOOKGUARD_API_KEY` | Yes (for authenticated tools) | — | Management API Bearer token (admin or scoped readonly key) |
+### Claude Code
 
-## Register with Grok Build
+```bash
+claude mcp add hookguard \
+  -e HOOKGUARD_URL=http://localhost:3000 \
+  -e HOOKGUARD_API_KEY="your-api-key" \
+  -- node "$(pwd)/mcp/dist/index.js"
+```
+
+### Cursor (`.cursor/mcp.json`) & Claude Desktop
+
+```json
+{
+  "mcpServers": {
+    "hookguard": {
+      "command": "node",
+      "args": ["/absolute/path/to/HookGuard/mcp/dist/index.js"],
+      "env": {
+        "HOOKGUARD_URL": "http://localhost:3000",
+        "HOOKGUARD_API_KEY": "your-api-key"
+      }
+    }
+  }
+}
+```
+
+### OpenAI Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.hookguard]
+command = "node"
+args = ["/absolute/path/to/HookGuard/mcp/dist/index.js"]
+
+[mcp_servers.hookguard.env]
+HOOKGUARD_URL = "http://localhost:3000"
+HOOKGUARD_API_KEY = "your-api-key"
+```
+
+### Grok Build (`xai-org/grok-build`)
 
 ```bash
 grok mcp add hookguard \
   -e HOOKGUARD_URL=http://localhost:3000 \
-  -e HOOKGUARD_API_KEY="$HOOKGUARD_API_KEY" \
-  -- node /path/to/HookGuard/mcp/dist/index.js
+  -e HOOKGUARD_API_KEY="your-api-key" \
+  -- node "$(pwd)/mcp/dist/index.js"
 
 grok mcp doctor hookguard
 ```
 
-For project-scoped registration (writes `./.grok/config.toml` — keep keys out of Git by referencing env vars or local overrides):
+## Available Tools (12)
 
-```bash
-grok mcp add --scope project hookguard -- node ./mcp/dist/index.js
-```
-
-## Exposed MCP Tools
-
-### Read-Only Tools (`readOnlyHint: true`)
+### Read-Only Inspection Tools (8)
 
 | Tool | Description |
 | --- | --- |
-| `hookguard_health` | Management `/api/healthz`, `/api/readyz`, auth role/permissions, queue lag, retry depth, DLQ depth, and xAI Grok diagnostics status |
-| `hookguard_list_endpoints` | List webhook endpoints, target URLs, fanout targets, HMAC rotation state, and ingress policies |
-| `hookguard_list_dlq` | List Dead-Letter Queue entries with cursor pagination and filters (`endpoint`, `reason`, `replayable_only`) |
-| `hookguard_inspect_event` | Inspect a persisted event with redacted headers, bounded payload preview, and all delivery attempts |
-| `hookguard_inspect_delivery` | Inspect a single delivery attempt by `delivery_id` (HTTP status, latency, response body, retries, parent event) |
-| `hookguard_diagnose_dlq` | Run optional redacted root-cause triage via xAI Grok API (`POST /api/dlq/diagnose`, requires `XAI_API_KEY` on management) |
+| `hookguard_health` | Readiness, liveness, RBAC identity, SLO summary, queue lag, retry & DLQ depth, AI diagnostics status |
+| `hookguard_list_endpoints` | List endpoints with optional `slug_filter` and `active_only` filters |
+| `hookguard_get_endpoint` | Inspect a single endpoint's provider verification scheme, outbound signing, fanout targets, and circuit breaker |
+| `hookguard_list_events` | List persisted webhook events for an endpoint (`status`, `search`, `limit`) |
+| `hookguard_list_dlq` | Inspect Dead-Letter Queue failures (`endpoint`, `reason`, `replayable_only`, cursor pagination) |
+| `hookguard_inspect_event` | Inspect redacted headers, bounded payload preview, and all delivery attempts for an event |
+| `hookguard_inspect_delivery` | Inspect a single delivery attempt (HTTP status, latency, response body, retries) |
+| `hookguard_diagnose_dlq` | Redacted root-cause triage (`mode="auto"` uses configured AI provider or zero-key local SRE rules) |
 
-### Guarded Mutating Tools (`readOnlyHint: false`)
+### Guarded Single-Item Mutating Tools (4)
 
-Both mutating tools enforce an explicit **`confirm: true`** guardrail and intentionally operate on a **single** delivery or endpoint at a time (never bulk loops) so an agent cannot accidentally trigger replay storms:
+All mutating tools default to **`confirm=false` (dry-run preview)** and intentionally refuse unbounded bulk loops:
 
-| Tool | Safety Guardrail |
+| Tool | Description |
 | --- | --- |
-| `hookguard_replay_delivery` | Single `delivery_id` UUID only. Calling with `confirm: false` (default) performs a read-only dry-run preview; pass `confirm: true` to enqueue the replay through HookGuard's guarded queue path. |
-| `hookguard_send_test_delivery` | Single `endpoint_id` UUID only, payload capped at 16 KiB. Calling with `confirm: false` (default) returns a dry-run preview; pass `confirm: true` to queue the synthetic webhook. |
-
-## Security Notes
-
-- The MCP server talks strictly to HookGuard's Management API using RBAC-enforced Bearer keys — you can give an agent a `readonly` key (or an endpoint-scoped key via `HOOKGUARD_AUTH_KEYS_JSON`) if you want read-only triage without replay permissions.
-- All diagnostic logs are written to `stderr`; `stdout` is reserved exclusively for MCP JSON-RPC frames.
-- When `hookguard_diagnose_dlq` is invoked, HookGuard's server-side redactor strips `Authorization`, `Cookie`, signature headers, query tokens, and secret JSON fields before calling `https://api.x.ai/v1/chat/completions`.
+| `hookguard_replay_delivery` | Queue a single failed delivery through HookGuard's guarded Redis Streams replay path (`confirm=true`) |
+| `hookguard_send_test_delivery` | Queue a single synthetic test webhook to verify downstream health (`confirm=true`) |
+| `hookguard_create_endpoint` | Create a single SSRF-validated endpoint with a provider verification preset (`confirm=true`) |
+| `hookguard_set_endpoint_active` | Pause (`is_active=false`) or resume (`is_active=true`) an endpoint during incidents (`confirm=true`) |

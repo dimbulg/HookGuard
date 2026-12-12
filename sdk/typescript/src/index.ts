@@ -3,6 +3,7 @@ import type {
   AuthIdentity,
   CreateEndpointRequest,
   DashboardSummary,
+  DeleteEndpointResponse,
   DeliveryDetails,
   DiagnoseDlqRequest,
   DlqDiagnosisResponse,
@@ -25,7 +26,20 @@ import type {
   ReplayBulkResponse,
   RotateEndpointHMACSecretRequest,
   TestDeliveryRequest,
+  UpdateEndpointRequest,
 } from './types.js';
+
+export {
+  signStandardWebhook,
+  verifyHookGuardSignature,
+  verifyStandardWebhook,
+  WebhookVerificationError,
+} from './verify.js';
+export type {
+  HeaderLookupInput,
+  VerifiedStandardWebhook,
+  VerifyStandardWebhookOptions,
+} from './verify.js';
 
 export type {
   AuditCursor,
@@ -38,12 +52,14 @@ export type {
   CreateEndpointRequest,
   DashboardSummary,
   DashboardTopFailedEndpoint,
+  DeleteEndpointResponse,
   DeliveryAttempt,
   DeliveryDetails,
   DeliveryStatus,
   DeliverySummary,
   DiagnoseDlqRequest,
   DlqDiagnosisResponse,
+  DlqDiagnosticsProvider,
   DlqDiagnosticsStatus,
   DLQItem,
   DLQListResponse,
@@ -59,6 +75,7 @@ export type {
   HookGuardClientOptions,
   HookGuardRequestOptions,
   IngestAccepted,
+  IngressProvider,
   ListAuditQuery,
   ListDlqQuery,
   ListEndpointEventsQuery,
@@ -69,6 +86,7 @@ export type {
   ReplayBulkResultItem,
   RotateEndpointHMACSecretRequest,
   TestDeliveryRequest,
+  UpdateEndpointRequest,
 } from './types.js';
 
 function ensureTrailingSlash(value: string): string {
@@ -249,6 +267,50 @@ export class HookGuardClient {
         method: 'POST',
         headers: this.buildHeaders('application/json'),
         body: JSON.stringify(body),
+      },
+      options,
+    );
+  }
+
+  getEndpoint(endpointId: string, options?: HookGuardRequestOptions): Promise<Endpoint> {
+    return this.jsonRequest<Endpoint>(
+      this.managementBaseUrl,
+      `/api/endpoints/${encodeURIComponent(endpointId)}`,
+      {
+        method: 'GET',
+        headers: this.buildHeaders(),
+      },
+      options,
+    );
+  }
+
+  updateEndpoint(
+    endpointId: string,
+    body: UpdateEndpointRequest,
+    options?: HookGuardRequestOptions,
+  ): Promise<Endpoint> {
+    return this.jsonRequest<Endpoint>(
+      this.managementBaseUrl,
+      `/api/endpoints/${encodeURIComponent(endpointId)}`,
+      {
+        method: 'PATCH',
+        headers: this.buildHeaders('application/json'),
+        body: JSON.stringify(body),
+      },
+      options,
+    );
+  }
+
+  deleteEndpoint(
+    endpointId: string,
+    options?: HookGuardRequestOptions,
+  ): Promise<DeleteEndpointResponse> {
+    return this.jsonRequest<DeleteEndpointResponse>(
+      this.managementBaseUrl,
+      `/api/endpoints/${encodeURIComponent(endpointId)}`,
+      {
+        method: 'DELETE',
+        headers: this.buildHeaders(),
       },
       options,
     );

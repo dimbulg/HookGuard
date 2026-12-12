@@ -115,7 +115,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        service: [ingress, forwarder, cron]
+        service: [ingress, forwarder, cron, cli, sdk/go]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -181,12 +181,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Build TypeScript SDK
+      - name: Build and test TypeScript SDK
         working-directory: sdk/typescript
         run: |
           npm ci
           npm run typecheck
-          npm run build
+          npm test
+      - name: Test Python SDK
+        working-directory: sdk/python
+        run: python3 -m unittest discover -s tests -v
 
   mcp-server:
     name: MCP Server
