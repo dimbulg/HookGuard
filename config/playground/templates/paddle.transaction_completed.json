@@ -1,0 +1,10 @@
+{
+  "event_id": "evt___EVENT_ID__",
+  "event_type": "__EVENT_TYPE__",
+  "occurred_at": "__TIMESTAMP_ISO__",
+  "data": {
+    "id": "txn___EVENT_ID__",
+    "currency_code": "USD",
+    "status": "completed"
+  }
+}

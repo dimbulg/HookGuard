@@ -22,7 +22,15 @@ import (
 	"github.com/dimbulg/HookGuard/cli/internal/signing"
 )
 
-var version = "0.2.0"
+var version = "0.3.0"
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(value string) error {
+	*s = append(*s, value)
+	return nil
+}
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -57,6 +65,10 @@ func run(args []string) error {
 		return runDLQ(args[1:])
 	case "test-delivery":
 		return runTestDelivery(args[1:])
+	case "export":
+		return runExport(args[1:])
+	case "apply":
+		return runApply(args[1:])
 	default:
 		printRootUsage()
 		return fmt.Errorf("unknown command %q", args[0])
@@ -70,22 +82,25 @@ Usage:
   hookguard <command> [flags]
 
 Local Developer Commands (zero Docker / Postgres / Redis required):
-  dev             Start local webhook gateway, live inspector UI, signature verifier & replay server
-  trigger         Send a cryptographically signed webhook (stripe, github, shopify, slack, standard_webhooks, linear, agent, generic)
-  verify          Verify a webhook signature locally for debugging
+  dev             Start local webhook gateway, live inspector UI, multi-route forwarder & Edit-and-Replay server
+  trigger         Send a signed webhook (12 providers: stripe, github, shopify, slack, standard_webhooks, linear, discord, paddle, twitch, gitlab, sentry, generic, agent)
+  verify          Verify a webhook signature locally (including Ed25519 for Discord)
 
 Control-Plane Commands (uses HOOKGUARD_URL & HOOKGUARD_API_KEY):
   status          Show management health, SLOs, queue lag, and DLQ depth
   endpoints       Manage endpoints (list, get, create, update, pause, resume, delete, rotate-secret)
   events          List or inspect persisted webhook events (list, inspect)
   dlq             Triage and safely replay Dead-Letter Queue items (list, diagnose, replay)
+  export          Export endpoints as a declarative GitOps JSON manifest
+  apply           Apply a declarative GitOps endpoint manifest (--dry-run supported, expands ${ENV_VAR})
   test-delivery   Queue a synthetic test webhook to an endpoint
   version         Print CLI version
 
 Quick Examples:
-  hookguard dev --forward http://localhost:4000/webhooks --provider stripe --secret whsec_local
-  hookguard trigger --url http://localhost:8080/i/demo --provider stripe --secret whsec_local
-  hookguard dlq list --replayable
+  hookguard dev --route stripe=http://localhost:4001/billing --route github=http://localhost:4002/ci
+  hookguard trigger --url http://localhost:8080/i/stripe --provider stripe --secret whsec_local
+  hookguard export -o hookguard.endpoints.json
+  hookguard apply -f hookguard.endpoints.json --dry-run
   hookguard dlq diagnose <delivery-id> --mode auto
 `)
 }
@@ -120,8 +135,10 @@ func runDev(args []string) error {
 	fs := flag.NewFlagSet("dev", flag.ContinueOnError)
 	port := fs.Int("port", 8080, "Local webhook ingress port")
 	uiPort := fs.Int("ui-port", 4040, "Local live inspector web UI port")
-	forward := fs.String("forward", "", "Comma-separated target URL(s) to forward accepted webhooks to")
-	provider := fs.String("provider", "generic", "Inbound signature verifier (generic|stripe|github|shopify|slack|standard_webhooks|linear)")
+	forward := fs.String("forward", "", "Comma-separated default target URL(s) to forward accepted webhooks to")
+	var routeFlags stringSliceFlag
+	fs.Var(&routeFlags, "route", "Per-slug local route mapping <slug>=<target_url> (repeatable)")
+	provider := fs.String("provider", "generic", "Inbound signature verifier (generic|stripe|github|shopify|slack|standard_webhooks|linear|discord|paddle|twitch|gitlab|sentry)")
 	secret := fs.String("secret", "", "Optional inbound signing secret to verify requests")
 	outboundSecret := fs.String("outbound-secret", "", "Optional Standard Webhooks secret (whsec_...) to sign forwarded requests")
 	toleranceSec := fs.Int("tolerance-sec", 300, "Timestamp replay tolerance in seconds")
@@ -146,10 +163,25 @@ func runDev(args []string) error {
 		}
 	}
 
+	routes := map[string][]string{}
+	for _, rawRoute := range routeFlags {
+		parts := strings.SplitN(strings.TrimSpace(rawRoute), "=", 2)
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return fmt.Errorf("invalid --route %q (expected <slug>=<target_url>)", rawRoute)
+		}
+		slugKey := strings.TrimSpace(parts[0])
+		for _, target := range strings.Split(parts[1], ",") {
+			if t := strings.TrimSpace(target); t != "" {
+				routes[slugKey] = append(routes[slugKey], t)
+			}
+		}
+	}
+
 	srv := devserver.New(devserver.Config{
 		IngressPort:    *port,
 		UIPort:         *uiPort,
 		ForwardURLs:    forwardURLs,
+		Routes:         routes,
 		Provider:       normProvider,
 		IngressSecret:  *secret,
 		OutboundSecret: *outboundSecret,
@@ -173,10 +205,15 @@ func runDev(args []string) error {
 	fmt.Printf("\n  \x1b[32;1mHookGuard Local Dev Gateway\x1b[0m (zero dependencies)\n\n")
 	fmt.Printf("  Ingress URL   : http://localhost:%d/i/<any-slug>\n", *port)
 	fmt.Printf("  Inspector UI  : http://localhost:%d\n", *uiPort)
+	if len(routes) > 0 {
+		for rSlug, targets := range routes {
+			fmt.Printf("  Route /i/%-10s -> %s\n", rSlug, strings.Join(targets, ", "))
+		}
+	}
 	if len(forwardURLs) > 0 {
 		fmt.Printf("  Forwarding to : %s\n", strings.Join(forwardURLs, ", "))
-	} else {
-		fmt.Printf("  Forwarding to : (inspect-only mode — pass --forward http://localhost:4000/hook)\n")
+	} else if len(routes) == 0 {
+		fmt.Printf("  Forwarding to : (inspect-only mode — pass --forward http://localhost:4000/hook or --route slug=url)\n")
 	}
 	if strings.TrimSpace(*secret) != "" {
 		fmt.Printf("  Verification  : %s (%s)\n", normProvider, signing.DefaultHeader(normProvider))
@@ -226,7 +263,7 @@ func runTrigger(args []string) error {
 	targetURL := fs.String("url", "", "Target ingress URL (e.g. http://localhost:8080/i/payments)")
 	slug := fs.String("slug", "", "Endpoint slug (alternative to --url, uses --ingress-url)")
 	ingressBase := fs.String("ingress-url", envOr("HOOKGUARD_INGRESS_URL", "http://localhost:8080"), "Ingress base URL")
-	provider := fs.String("provider", "generic", "Provider format (generic|stripe|github|shopify|slack|standard_webhooks|linear|agent)")
+	provider := fs.String("provider", "generic", "Provider format (generic|stripe|github|shopify|slack|standard_webhooks|linear|discord|paddle|twitch|gitlab|sentry|agent)")
 	secret := fs.String("secret", "", "Signing secret")
 	payloadFile := fs.String("payload-file", "", "Path to raw payload file (optional)")
 	count := fs.Int("count", 1, "Number of webhooks to send")
@@ -298,7 +335,7 @@ func runTrigger(args []string) error {
 
 func runVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	provider := fs.String("provider", "generic", "Provider format (generic|stripe|github|shopify|slack|standard_webhooks|linear)")
+	provider := fs.String("provider", "generic", "Provider format (generic|stripe|github|shopify|slack|standard_webhooks|linear|discord|paddle|twitch|gitlab|sentry)")
 	secret := fs.String("secret", "", "Signing secret (required)")
 	signature := fs.String("signature", "", "Signature header value (required)")
 	webhookID := fs.String("webhook-id", "", "Standard Webhooks webhook-id header")
@@ -328,12 +365,21 @@ func runVerify(args []string) error {
 	headers := http.Header{}
 	headers.Set(signing.DefaultHeader(norm), *signature)
 	if *webhookID != "" {
-		headers.Set("webhook-id", *webhookID)
+		if norm == signing.ProviderTwitch {
+			headers.Set("Twitch-Eventsub-Message-Id", *webhookID)
+		} else {
+			headers.Set("webhook-id", *webhookID)
+		}
 	}
 	if *timestamp != "" {
-		if norm == signing.ProviderSlack {
+		switch norm {
+		case signing.ProviderSlack:
 			headers.Set("X-Slack-Request-Timestamp", *timestamp)
-		} else {
+		case signing.ProviderDiscord:
+			headers.Set("X-Signature-Timestamp", *timestamp)
+		case signing.ProviderTwitch:
+			headers.Set("Twitch-Eventsub-Message-Timestamp", *timestamp)
+		default:
 			headers.Set("webhook-timestamp", *timestamp)
 		}
 	}
@@ -438,11 +484,15 @@ func runEndpoints(args []string) error {
 		fs := flag.NewFlagSet("endpoints create", flag.ContinueOnError)
 		baseURL := fs.String("url", envOr("HOOKGUARD_URL", "http://localhost:3000"), "Management API URL")
 		apiKey := fs.String("api-key", envOr("HOOKGUARD_API_KEY", ""), "Management API key")
+		customSlug := fs.String("slug", "", "Optional custom endpoint slug (3-32 chars)")
 		targetURL := fs.String("target", "", "Primary downstream target URL (required)")
 		provider := fs.String("provider", "generic", "Inbound provider verifier")
 		secret := fs.String("secret", "", "Optional inbound signing secret")
 		outboundSecret := fs.String("outbound-secret", "", "Optional outbound Standard Webhooks signing secret")
 		fanout := fs.String("fanout", "", "Optional comma-separated additional fanout target URLs")
+		dedupeWindow := fs.Int("dedupe-window", 0, "Edge deduplication window in seconds (0-86400)")
+		filterEvents := fs.String("filter-events", "", "Optional comma-separated allowed event_types glob patterns")
+		timeoutMs := fs.Int("timeout-ms", 0, "Optional per-endpoint delivery timeout in ms (500-30000)")
 		cbThreshold := fs.Int("cb-threshold", 0, "Circuit breaker consecutive failure threshold")
 		cbOpenSec := fs.Int("cb-open-sec", 60, "Circuit breaker open window in seconds")
 		if err := fs.Parse(rest); err != nil {
@@ -459,11 +509,31 @@ func runEndpoints(args []string) error {
 			"target_url":       *targetURL,
 			"ingress_provider": *provider,
 		}
+		if strings.TrimSpace(*customSlug) != "" {
+			payload["slug"] = strings.TrimSpace(*customSlug)
+		}
 		if *secret != "" {
 			payload["ingress_hmac_secret"] = *secret
 		}
 		if *outboundSecret != "" {
 			payload["outbound_signing_secret"] = *outboundSecret
+		}
+		if *dedupeWindow > 0 {
+			payload["ingress_dedupe_window_sec"] = *dedupeWindow
+		}
+		if *timeoutMs > 0 {
+			payload["delivery_timeout_ms"] = *timeoutMs
+		}
+		if strings.TrimSpace(*filterEvents) != "" {
+			var evTypes []string
+			for _, p := range strings.Split(*filterEvents, ",") {
+				if t := strings.TrimSpace(p); t != "" {
+					evTypes = append(evTypes, t)
+				}
+			}
+			if len(evTypes) > 0 {
+				payload["delivery_filter_rules"] = map[string]any{"event_types": evTypes}
+			}
 		}
 		if strings.TrimSpace(*fanout) != "" {
 			var list []string
@@ -539,6 +609,9 @@ func runEndpoints(args []string) error {
 		targetURL := fs.String("target", "", "New primary target URL")
 		provider := fs.String("provider", "", "New ingress provider")
 		outboundSecret := fs.String("outbound-secret", "", "New outbound Standard Webhooks signing secret")
+		dedupeWindow := fs.Int("dedupe-window", -1, "Edge deduplication window in seconds (0-86400)")
+		filterEvents := fs.String("filter-events", "", "Comma-separated allowed event_types glob patterns (or 'clear')")
+		timeoutMs := fs.Int("timeout-ms", 0, "Per-endpoint delivery timeout in ms (500-30000)")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
@@ -555,8 +628,27 @@ func runEndpoints(args []string) error {
 		if *outboundSecret != "" {
 			payload["outbound_signing_secret"] = *outboundSecret
 		}
+		if *dedupeWindow >= 0 {
+			payload["ingress_dedupe_window_sec"] = *dedupeWindow
+		}
+		if *timeoutMs > 0 {
+			payload["delivery_timeout_ms"] = *timeoutMs
+		}
+		if strings.TrimSpace(*filterEvents) != "" {
+			if strings.EqualFold(strings.TrimSpace(*filterEvents), "clear") {
+				payload["delivery_filter_rules"] = nil
+			} else {
+				var evTypes []string
+				for _, p := range strings.Split(*filterEvents, ",") {
+					if t := strings.TrimSpace(p); t != "" {
+						evTypes = append(evTypes, t)
+					}
+				}
+				payload["delivery_filter_rules"] = map[string]any{"event_types": evTypes}
+			}
+		}
 		if len(payload) == 0 {
-			return errors.New("specify at least one update flag (--target, --provider, --outbound-secret)")
+			return errors.New("specify at least one update flag (--target, --provider, --outbound-secret, --dedupe-window, --filter-events, --timeout-ms)")
 		}
 		client, err := newControlPlaneClient(*baseURL, *apiKey)
 		if err != nil {
@@ -639,7 +731,7 @@ func runEvents(args []string) error {
 		fs := flag.NewFlagSet("events list", flag.ContinueOnError)
 		baseURL := fs.String("url", envOr("HOOKGUARD_URL", "http://localhost:3000"), "Management API URL")
 		apiKey := fs.String("api-key", envOr("HOOKGUARD_API_KEY", ""), "Management API key")
-		status := fs.String("status", "all", "Status filter (all|failed|pending|successful|manual)")
+		status := fs.String("status", "all", "Status filter (all|failed|pending|successful|filtered|manual)")
 		limit := fs.Int("limit", 20, "Page limit")
 		if err := fs.Parse(rest); err != nil {
 			return err
@@ -837,4 +929,96 @@ func restOr(args []string) []string {
 		return []string{}
 	}
 	return args
+}
+
+func runExport(args []string) error {
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	baseURL := fs.String("url", envOr("HOOKGUARD_URL", "http://localhost:3000"), "Management API URL")
+	apiKey := fs.String("api-key", envOr("HOOKGUARD_API_KEY", ""), "Management API key")
+	outPath := fs.String("o", "", "Write exported GitOps JSON manifest to file path (default stdout)")
+	if err := fs.Parse(restOr(args)); err != nil {
+		return err
+	}
+	client, err := newControlPlaneClient(*baseURL, *apiKey)
+	if err != nil {
+		return err
+	}
+	var manifest map[string]any
+	if err := client.DoJSON(context.Background(), http.MethodGet, "/api/endpoints/export", nil, nil, &manifest); err != nil {
+		return err
+	}
+	encoded, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	if strings.TrimSpace(*outPath) != "" {
+		if err := os.WriteFile(*outPath, encoded, 0o600); err != nil {
+			return fmt.Errorf("write manifest: %w", err)
+		}
+		fmt.Printf("Exported HookGuard GitOps manifest to %s\n", *outPath)
+		return nil
+	}
+	_, err = os.Stdout.Write(encoded)
+	return err
+}
+
+func expandEnvPlaceholders(v any) any {
+	switch node := v.(type) {
+	case string:
+		return os.Expand(node, func(name string) string {
+			if val, ok := os.LookupEnv(name); ok {
+				return val
+			}
+			return "${" + name + "}"
+		})
+	case map[string]any:
+		out := make(map[string]any, len(node))
+		for k, val := range node {
+			out[k] = expandEnvPlaceholders(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(node))
+		for i, item := range node {
+			out[i] = expandEnvPlaceholders(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func runApply(args []string) error {
+	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
+	baseURL := fs.String("url", envOr("HOOKGUARD_URL", "http://localhost:3000"), "Management API URL")
+	apiKey := fs.String("api-key", envOr("HOOKGUARD_API_KEY", ""), "Management API key")
+	filePath := fs.String("f", "", "Path to declarative GitOps JSON manifest (required)")
+	dryRun := fs.Bool("dry-run", false, "Preview create/update/unchanged diff without applying changes")
+	if err := fs.Parse(restOr(args)); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*filePath) == "" {
+		return errors.New("usage: hookguard apply -f <manifest.json> [--dry-run]")
+	}
+	raw, err := os.ReadFile(*filePath)
+	if err != nil {
+		return fmt.Errorf("read manifest: %w", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return fmt.Errorf("parse manifest JSON: %w", err)
+	}
+	expanded, _ := expandEnvPlaceholders(parsed).(map[string]any)
+	expanded["dry_run"] = *dryRun
+
+	client, err := newControlPlaneClient(*baseURL, *apiKey)
+	if err != nil {
+		return err
+	}
+	var out map[string]any
+	if err := client.DoJSON(context.Background(), http.MethodPost, "/api/endpoints/sync", nil, expanded, &out); err != nil {
+		return err
+	}
+	return printJSON(out)
 }

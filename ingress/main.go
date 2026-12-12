@@ -135,6 +135,7 @@ type ingressEndpointPolicy struct {
 	endpointID            string
 	provider              string
 	timestampToleranceSec int
+	dedupeWindowSec       int
 	hmacSecret            string
 	hmacSecrets           []string
 	signatureHeader       string
@@ -242,6 +243,12 @@ var (
 			Help: "Total webhook requests received, labeled by outcome.",
 		},
 		[]string{"outcome"},
+	)
+	webhooksDeduplicatedTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "hookguard_ingress_deduplicated_total",
+			Help: "Total duplicate inbound webhooks suppressed by edge idempotency checks.",
+		},
 	)
 	webhookPayloadBytes = prometheus.NewHistogram(
 		prometheus.HistogramOpts{
@@ -436,6 +443,7 @@ type recoverableEventRef struct {
 type EventPayload struct {
 	DeliveryID        string              `json:"delivery_id"`
 	EventID           string              `json:"event_id,omitempty"`
+	IdempotencyKey    string              `json:"idempotency_key,omitempty"`
 	Slug              string              `json:"slug"`
 	HTTPMethod        string              `json:"http_method"`
 	Headers           map[string][]string `json:"headers,omitempty"`
@@ -453,6 +461,7 @@ func initObservability() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 	prometheus.MustRegister(
 		webhooksReceived,
+		webhooksDeduplicatedTotal,
 		webhookPayloadBytes,
 		rateLimiterFallbackTotal,
 		rateLimiterLocalOverflowTotal,
@@ -627,11 +636,16 @@ func persistIngressEvent(ctx context.Context, endpointID string, event EventPayl
 		payloadSize = int64(len(storage.payload))
 	}
 
+	var idempotencyKey sql.NullString
+	if cleaned := sanitizeIdempotencyKey(event.IdempotencyKey); cleaned != "" {
+		idempotencyKey = sql.NullString{String: cleaned, Valid: true}
+	}
+
 	_, err = dbClient.ExecContext(ctx, `
-		INSERT INTO events (id, endpoint_id, http_method, headers, query_params, payload, payload_nonce, encryption_version, payload_size_bytes, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO events (id, endpoint_id, http_method, headers, query_params, payload, payload_nonce, encryption_version, payload_size_bytes, idempotency_key, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT (id) DO NOTHING
-	`, eventID, endpointID, httpMethod, storage.headersJSON, queryParamsJSON, storage.payload, storage.payloadNonce, storage.encryptionVersion, payloadSize, receivedAt)
+	`, eventID, endpointID, httpMethod, storage.headersJSON, queryParamsJSON, storage.payload, storage.payloadNonce, storage.encryptionVersion, payloadSize, idempotencyKey, receivedAt)
 	if err != nil {
 		return fmt.Errorf("insert event: %w", err)
 	}
@@ -1101,6 +1115,7 @@ func resolveIngressEndpointPolicy(ctx context.Context, slug string) (ingressEndp
 	var signatureHeader string
 	var ingressProvider string
 	var timestampToleranceSec int
+	var dedupeWindowSec int
 	var ipAllowlist pq.StringArray
 	var contentTypeAllowlist pq.StringArray
 	var methodAllowlist pq.StringArray
@@ -1122,6 +1137,7 @@ func resolveIngressEndpointPolicy(ctx context.Context, slug string) (ingressEndp
 			COALESCE(ingress_signature_header, ''),
 			COALESCE(ingress_provider, 'generic'),
 			COALESCE(ingress_timestamp_tolerance_sec, 300),
+			COALESCE(ingress_dedupe_window_sec, 0),
 			COALESCE(ingress_ip_allowlist, ARRAY[]::TEXT[]),
 			COALESCE(ingress_content_type_allowlist, ARRAY[]::TEXT[]),
 			COALESCE(ingress_method_allowlist, ARRAY[]::TEXT[]),
@@ -1143,6 +1159,7 @@ func resolveIngressEndpointPolicy(ctx context.Context, slug string) (ingressEndp
 		&signatureHeader,
 		&ingressProvider,
 		&timestampToleranceSec,
+		&dedupeWindowSec,
 		&ipAllowlist,
 		&contentTypeAllowlist,
 		&methodAllowlist,
@@ -1193,12 +1210,19 @@ func resolveIngressEndpointPolicy(ctx context.Context, slug string) (ingressEndp
 		return ingressEndpointPolicy{}, false, err
 	}
 
+	if dedupeWindowSec < 0 {
+		dedupeWindowSec = 0
+	} else if dedupeWindowSec > maxDedupeWindowSec {
+		dedupeWindowSec = maxDedupeWindowSec
+	}
+
 	normalizedProvider := normalizeIngressProvider(ingressProvider)
 	policy := ingressEndpointPolicy{
 		endpointActive:        isActive,
 		endpointID:            strings.TrimSpace(endpointID),
 		provider:              normalizedProvider,
 		timestampToleranceSec: timestampToleranceSec,
+		dedupeWindowSec:       dedupeWindowSec,
 		hmacSecret:            hmacSecret,
 		hmacSecrets:           hmacSecrets,
 		signatureHeader:       strings.TrimSpace(signatureHeader),
@@ -2338,7 +2362,8 @@ func handleIngress(w http.ResponseWriter, r *http.Request) {
 
 	payloadSize := int64(len(bodyData))
 
-	sigCheck := verifyProviderRequestSignature(policy, r.Header, bodyData, time.Now().UTC())
+	nowUTC := time.Now().UTC()
+	sigCheck := verifyProviderRequestSignature(policy, r.Header, bodyData, nowUTC)
 	if !sigCheck.Valid {
 		outcomeLabel := "rejected_signature_invalid"
 		if sigCheck.Reason == "signature_missing" {
@@ -2350,6 +2375,29 @@ func handleIngress(w http.ResponseWriter, r *http.Request) {
 		endpointPolicyRejectionsTotal.WithLabelValues(sigCheck.Reason).Inc()
 		http.Error(w, sigCheck.Message, http.StatusUnauthorized)
 		return
+	}
+
+	var idempotencyKey string
+	if policy.dedupeWindowSec > 0 {
+		idempotencyKey = extractIdempotencyKey(policy.provider, r.Header, bodyData)
+		if idempotencyKey != "" && strings.TrimSpace(policy.endpointID) != "" {
+			since := nowUTC.Add(-time.Duration(policy.dedupeWindowSec) * time.Second)
+			existingID, dupFound, dedupeErr := findDeduplicatedEventIDFn(r.Context(), policy.endpointID, idempotencyKey, since)
+			if dedupeErr != nil {
+				slog.Warn("Ingress deduplication lookup failed; continuing ingest", "slug", slug, "endpoint_id", policy.endpointID, "error", dedupeErr)
+			} else if dupFound && existingID != "" {
+				webhooksReceived.WithLabelValues("deduplicated").Inc()
+				webhooksDeduplicatedTotal.Inc()
+				slog.Info("Webhook deduplicated at edge", "delivery_id", existingID, "slug", slug, "idempotency_key", idempotencyKey)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"delivery_id":  existingID,
+					"deduplicated": true,
+				})
+				return
+			}
+		}
 	}
 
 	// Generate a unique Delivery ID
@@ -2365,14 +2413,15 @@ func handleIngress(w http.ResponseWriter, r *http.Request) {
 	}
 
 	event := EventPayload{
-		DeliveryID:  deliveryID,
-		Slug:        slug,
-		HTTPMethod:  r.Method,
-		Headers:     headers,
-		QueryParams: r.URL.Query(),
-		Payload:     bodyData,
-		PayloadSize: payloadSize,
-		ReceivedAt:  time.Now().UTC(),
+		DeliveryID:     deliveryID,
+		IdempotencyKey: idempotencyKey,
+		Slug:           slug,
+		HTTPMethod:     r.Method,
+		Headers:        headers,
+		QueryParams:    r.URL.Query(),
+		Payload:        bodyData,
+		PayloadSize:    payloadSize,
+		ReceivedAt:     nowUTC,
 	}
 
 	if len(encryptionKey) > 0 {
@@ -2414,6 +2463,9 @@ func handleIngress(w http.ResponseWriter, r *http.Request) {
 			webhooksReceived.WithLabelValues("error").Inc()
 			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 			return
+		}
+		if policy.dedupeWindowSec > 0 && idempotencyKey != "" {
+			recordDeduplicatedEventCache(policy.endpointID, idempotencyKey, deliveryID, event.ReceivedAt)
 		}
 		eventToQueue = EventPayload{
 			DeliveryID:  deliveryID,

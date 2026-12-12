@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -20,6 +21,11 @@ const (
 	providerSlack            = "slack"
 	providerStandardWebhooks = "standard_webhooks"
 	providerLinear           = "linear"
+	providerDiscord          = "discord"
+	providerPaddle           = "paddle"
+	providerTwitch           = "twitch"
+	providerGitLab           = "gitlab"
+	providerSentry           = "sentry"
 
 	defaultTimestampToleranceSec = 300
 	maxTimestampToleranceSec     = 86400
@@ -47,6 +53,16 @@ func normalizeIngressProvider(raw string) string {
 		return providerStandardWebhooks
 	case providerLinear:
 		return providerLinear
+	case providerDiscord:
+		return providerDiscord
+	case providerPaddle:
+		return providerPaddle
+	case providerTwitch:
+		return providerTwitch
+	case providerGitLab:
+		return providerGitLab
+	case providerSentry:
+		return providerSentry
 	default:
 		return providerGeneric
 	}
@@ -66,6 +82,16 @@ func defaultSignatureHeaderForProvider(provider string) string {
 		return "webhook-signature"
 	case providerLinear:
 		return "Linear-Signature"
+	case providerDiscord:
+		return "X-Signature-Ed25519"
+	case providerPaddle:
+		return "Paddle-Signature"
+	case providerTwitch:
+		return "Twitch-Eventsub-Message-Signature"
+	case providerGitLab:
+		return "X-Gitlab-Token"
+	case providerSentry:
+		return "Sentry-Hook-Signature"
 	default:
 		return defaultIngressSignatureHeader
 	}
@@ -165,7 +191,36 @@ func verifyProviderRequestSignature(
 			now,
 			tolerance,
 		)
-	case providerGitHub, providerLinear, providerGeneric:
+	case providerDiscord:
+		return verifyDiscordEd25519Signature(
+			secrets,
+			headers.Get(sigHeader),
+			headers.Get("X-Signature-Timestamp"),
+			payload,
+			now,
+			tolerance,
+		)
+	case providerPaddle:
+		return verifyPaddleSignature(
+			secrets,
+			headers.Get(sigHeader),
+			payload,
+			now,
+			tolerance,
+		)
+	case providerTwitch:
+		return verifyTwitchEventSubSignature(
+			secrets,
+			headers.Get("Twitch-Eventsub-Message-Id"),
+			headers.Get("Twitch-Eventsub-Message-Timestamp"),
+			headers.Get(sigHeader),
+			payload,
+			now,
+			tolerance,
+		)
+	case providerGitLab:
+		return verifyGitLabToken(secrets, headers.Get(sigHeader))
+	case providerGitHub, providerLinear, providerSentry, providerGeneric:
 		rawSig := headers.Get(sigHeader)
 		if strings.TrimSpace(rawSig) == "" {
 			return signatureCheckResult{
@@ -437,5 +492,256 @@ func verifyStandardWebhooksSignature(
 		Valid:   false,
 		Reason:  "signature_invalid",
 		Message: "Unauthorized: invalid Standard Webhooks signature",
+	}
+}
+
+func decodeEd25519PublicKeyHex(raw string) (ed25519.PublicKey, bool) {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "0x")
+	decoded, err := hex.DecodeString(trimmed)
+	if err != nil {
+		return nil, false
+	}
+	if len(decoded) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(decoded), true
+	}
+	if len(decoded) == ed25519.PrivateKeySize {
+		pub, ok := ed25519.PrivateKey(decoded).Public().(ed25519.PublicKey)
+		return pub, ok
+	}
+	return nil, false
+}
+
+func verifyDiscordEd25519Signature(
+	keys []string,
+	rawSig string,
+	rawTimestamp string,
+	payload []byte,
+	now time.Time,
+	tolerance time.Duration,
+) signatureCheckResult {
+	sigHex := strings.TrimSpace(rawSig)
+	tsRaw := strings.TrimSpace(rawTimestamp)
+	if sigHex == "" || tsRaw == "" {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_missing",
+			Message: "Unauthorized: missing X-Signature-Ed25519 or X-Signature-Timestamp header",
+		}
+	}
+
+	ts, err := strconv.ParseInt(tsRaw, 10, 64)
+	if err != nil || !isTimestampWithinTolerance(ts, now, tolerance) {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_timestamp_expired",
+			Message: "Unauthorized: Discord signature timestamp outside replay tolerance window",
+		}
+	}
+
+	sigBytes, err := hex.DecodeString(sigHex)
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_invalid",
+			Message: "Unauthorized: malformed Ed25519 signature",
+		}
+	}
+
+	msg := make([]byte, 0, len(tsRaw)+len(payload))
+	msg = append(msg, tsRaw...)
+	msg = append(msg, payload...)
+
+	for _, candidateKey := range keys {
+		pubKey, ok := decodeEd25519PublicKeyHex(candidateKey)
+		if !ok {
+			continue
+		}
+		if ed25519.Verify(pubKey, msg, sigBytes) {
+			return signatureCheckResult{Valid: true}
+		}
+	}
+
+	return signatureCheckResult{
+		Valid:   false,
+		Reason:  "signature_invalid",
+		Message: "Unauthorized: invalid Discord Ed25519 signature",
+	}
+}
+
+func verifyPaddleSignature(
+	keys []string,
+	rawHeader string,
+	payload []byte,
+	now time.Time,
+	tolerance time.Duration,
+) signatureCheckResult {
+	trimmed := strings.TrimSpace(rawHeader)
+	if trimmed == "" {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_missing",
+			Message: "Unauthorized: missing Paddle-Signature header",
+		}
+	}
+
+	var tsRaw string
+	var candidates [][]byte
+	normalized := strings.ReplaceAll(trimmed, ",", ";")
+	for _, part := range strings.Split(normalized, ";") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		k := strings.TrimSpace(kv[0])
+		v := strings.TrimSpace(kv[1])
+		switch k {
+		case "ts":
+			tsRaw = v
+		case "h1":
+			if decoded, err := hex.DecodeString(v); err == nil && len(decoded) == sha256.Size {
+				candidates = append(candidates, decoded)
+			}
+		}
+	}
+
+	if tsRaw == "" || len(candidates) == 0 {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_invalid",
+			Message: "Unauthorized: malformed Paddle-Signature header",
+		}
+	}
+
+	ts, err := strconv.ParseInt(tsRaw, 10, 64)
+	if err != nil || !isTimestampWithinTolerance(ts, now, tolerance) {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_timestamp_expired",
+			Message: "Unauthorized: Paddle webhook timestamp outside replay tolerance window",
+		}
+	}
+
+	signed := make([]byte, 0, len(tsRaw)+1+len(payload))
+	signed = append(signed, tsRaw...)
+	signed = append(signed, ':')
+	signed = append(signed, payload...)
+
+	for _, key := range keys {
+		expected := computeHMACSHA256([]byte(key), signed)
+		for _, candidate := range candidates {
+			if hmac.Equal(candidate, expected) {
+				return signatureCheckResult{Valid: true}
+			}
+		}
+	}
+
+	return signatureCheckResult{
+		Valid:   false,
+		Reason:  "signature_invalid",
+		Message: "Unauthorized: invalid Paddle signature",
+	}
+}
+
+func verifyTwitchEventSubSignature(
+	keys []string,
+	messageID string,
+	rawTimestamp string,
+	rawSig string,
+	payload []byte,
+	now time.Time,
+	tolerance time.Duration,
+) signatureCheckResult {
+	id := strings.TrimSpace(messageID)
+	tsRaw := strings.TrimSpace(rawTimestamp)
+	sig := strings.TrimSpace(rawSig)
+	if id == "" || tsRaw == "" || sig == "" {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_missing",
+			Message: "Unauthorized: missing Twitch EventSub headers",
+		}
+	}
+
+	parsedTS, err := time.Parse(time.RFC3339Nano, tsRaw)
+	if err != nil {
+		parsedTS, err = time.Parse(time.RFC3339, tsRaw)
+	}
+	if err != nil {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_timestamp_expired",
+			Message: "Unauthorized: invalid Twitch EventSub timestamp",
+		}
+	}
+	diff := now.UTC().Sub(parsedTS.UTC())
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > tolerance {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_timestamp_expired",
+			Message: "Unauthorized: Twitch EventSub timestamp outside replay tolerance window",
+		}
+	}
+
+	if !strings.HasPrefix(strings.ToLower(sig), "sha256=") {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_invalid",
+			Message: "Unauthorized: invalid Twitch signature prefix",
+		}
+	}
+	decoded, err := hex.DecodeString(sig[len("sha256="):])
+	if err != nil || len(decoded) != sha256.Size {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_invalid",
+			Message: "Unauthorized: malformed Twitch EventSub signature digest",
+		}
+	}
+
+	signed := make([]byte, 0, len(id)+len(tsRaw)+len(payload))
+	signed = append(signed, id...)
+	signed = append(signed, tsRaw...)
+	signed = append(signed, payload...)
+
+	for _, key := range keys {
+		expected := computeHMACSHA256([]byte(key), signed)
+		if hmac.Equal(decoded, expected) {
+			return signatureCheckResult{Valid: true}
+		}
+	}
+
+	return signatureCheckResult{
+		Valid:   false,
+		Reason:  "signature_invalid",
+		Message: "Unauthorized: invalid Twitch EventSub signature",
+	}
+}
+
+func verifyGitLabToken(keys []string, rawHeader string) signatureCheckResult {
+	token := strings.TrimSpace(rawHeader)
+	if token == "" {
+		return signatureCheckResult{
+			Valid:   false,
+			Reason:  "signature_missing",
+			Message: "Unauthorized: missing X-Gitlab-Token header",
+		}
+	}
+
+	candidateDigest := sha256.Sum256([]byte(token))
+	for _, key := range keys {
+		expectedDigest := sha256.Sum256([]byte(key))
+		if hmac.Equal(candidateDigest[:], expectedDigest[:]) {
+			return signatureCheckResult{Valid: true}
+		}
+	}
+
+	return signatureCheckResult{
+		Valid:   false,
+		Reason:  "signature_invalid",
+		Message: "Unauthorized: invalid GitLab webhook token",
 	}
 }

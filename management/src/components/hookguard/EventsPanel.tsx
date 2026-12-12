@@ -957,6 +957,12 @@ function StatusBadge({ status }: { status: Delivery["status"] }) {
       text: "text-blue-700",
       dot: "bg-blue-500",
     },
+    FILTERED: {
+      bg: "bg-cyan-50",
+      border: "border-cyan-200",
+      text: "text-cyan-700",
+      dot: "bg-cyan-500",
+    },
   };
   const c = config[status];
 

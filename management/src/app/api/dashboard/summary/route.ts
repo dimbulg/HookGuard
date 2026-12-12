@@ -128,6 +128,7 @@ export async function GET(request: Request) {
                 COUNT(*)::bigint AS deliveries_total,
                 COUNT(*) FILTER (WHERE status = 'SUCCESS')::bigint AS deliveries_success,
                 COUNT(*) FILTER (WHERE status = 'FAILED')::bigint AS deliveries_failed,
+                COUNT(*) FILTER (WHERE status = 'FILTERED')::bigint AS deliveries_filtered,
                 COUNT(*) FILTER (WHERE status IN ('PENDING_RETRY', 'RETRY_IN_PROGRESS'))::bigint AS deliveries_retrying,
                 percentile_cont(0.95) WITHIN GROUP (ORDER BY response_time_ms) FILTER (WHERE response_time_ms IS NOT NULL) AS latency_p95_ms,
                 percentile_cont(0.99) WITHIN GROUP (ORDER BY response_time_ms) FILTER (WHERE response_time_ms IS NOT NULL) AS latency_p99_ms
@@ -157,9 +158,11 @@ export async function GET(request: Request) {
         const deliveriesTotal = Number.parseInt(String(row.deliveries_total ?? '0'), 10) || 0;
         const deliveriesSuccess = Number.parseInt(String(row.deliveries_success ?? '0'), 10) || 0;
         const deliveriesFailed = Number.parseInt(String(row.deliveries_failed ?? '0'), 10) || 0;
+        const deliveriesFiltered = Number.parseInt(String(row.deliveries_filtered ?? '0'), 10) || 0;
         const deliveriesRetrying = Number.parseInt(String(row.deliveries_retrying ?? '0'), 10) || 0;
-        const successRatePercent = deliveriesTotal > 0
-            ? Number(((deliveriesSuccess / deliveriesTotal) * 100).toFixed(2))
+        const deliveriesAttempted = Math.max(0, deliveriesTotal - deliveriesFiltered);
+        const successRatePercent = deliveriesAttempted > 0
+            ? Number(((deliveriesSuccess / deliveriesAttempted) * 100).toFixed(2))
             : 0;
 
         const topFailed = topFailedResult.rows.map((entry) => ({
@@ -201,6 +204,7 @@ export async function GET(request: Request) {
             deliveries_total: deliveriesTotal,
             deliveries_success: deliveriesSuccess,
             deliveries_failed: deliveriesFailed,
+            deliveries_filtered: deliveriesFiltered,
             deliveries_retrying: deliveriesRetrying,
             success_rate_percent: successRatePercent,
             latency_p95_ms: row.latency_p95_ms == null ? null : Math.round(Number(row.latency_p95_ms)),

@@ -1,0 +1,11 @@
+{
+  "subscription": {
+    "id": "sub___EVENT_ID__",
+    "type": "__EVENT_TYPE__",
+    "version": "2"
+  },
+  "event": {
+    "user_login": "hookguard_dev",
+    "broadcaster_user_login": "acme_live"
+  }
+}

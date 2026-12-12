@@ -245,4 +245,21 @@ export class HookGuardMcpClient {
       body,
     });
   }
+
+  exportConfig(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/api/endpoints/export');
+  }
+
+  simulateFilter(body: {
+    provider?: string;
+    headers?: Record<string, string | string[]>;
+    payload?: string | Record<string, unknown>;
+    filter_rules?: Record<string, unknown> | null;
+    dedupe_window_sec?: number;
+  }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/api/playground/simulate', {
+      method: 'POST',
+      body,
+    });
+  }
 }

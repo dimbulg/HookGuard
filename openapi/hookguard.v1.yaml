@@ -218,6 +218,10 @@ paths:
               type: object
               required: [target_url]
               properties:
+                slug:
+                  type: string
+                  pattern: '^[a-zA-Z0-9_-]{3,32}$'
+                  description: Optional custom endpoint slug (auto-generated if omitted).
                 target_url:
                   type: string
                   format: uri
@@ -230,13 +234,26 @@ paths:
                         format: uri
                 ingress_provider:
                   type: string
-                  enum: [generic, stripe, github, shopify, slack, standard_webhooks, linear]
+                  enum: [generic, stripe, github, shopify, slack, standard_webhooks, linear, discord, paddle, twitch, gitlab, sentry]
                   default: generic
                 ingress_timestamp_tolerance_sec:
                   type: integer
                   minimum: 5
                   maximum: 86400
                   default: 300
+                ingress_dedupe_window_sec:
+                  type: integer
+                  minimum: 0
+                  maximum: 86400
+                  default: 0
+                delivery_filter_rules:
+                  type: object
+                  nullable: true
+                delivery_timeout_ms:
+                  type: integer
+                  minimum: 500
+                  maximum: 30000
+                  nullable: true
                 ingress_hmac_secret:
                   type: string
                 ingress_signature_header:
@@ -244,6 +261,10 @@ paths:
                 outbound_signing_secret:
                   type: string
                   description: Optional Standard Webhooks v1.0 signing secret (e.g. whsec_...) encrypted at rest.
+                outbound_custom_headers:
+                  type: object
+                  additionalProperties:
+                    type: string
                 ingress_ip_allowlist:
                   oneOf:
                     - type: string
@@ -357,11 +378,23 @@ paths:
                         format: uri
                 ingress_provider:
                   type: string
-                  enum: [generic, stripe, github, shopify, slack, standard_webhooks, linear]
+                  enum: [generic, stripe, github, shopify, slack, standard_webhooks, linear, discord, paddle, twitch, gitlab, sentry]
                 ingress_timestamp_tolerance_sec:
                   type: integer
                   minimum: 5
                   maximum: 86400
+                ingress_dedupe_window_sec:
+                  type: integer
+                  minimum: 0
+                  maximum: 86400
+                delivery_filter_rules:
+                  type: object
+                  nullable: true
+                delivery_timeout_ms:
+                  type: integer
+                  minimum: 500
+                  maximum: 30000
+                  nullable: true
                 ingress_hmac_secret:
                   type: string
                   nullable: true
@@ -371,6 +404,11 @@ paths:
                 outbound_signing_secret:
                   type: string
                   nullable: true
+                outbound_custom_headers:
+                  type: object
+                  nullable: true
+                  additionalProperties:
+                    type: string
                 delivery_circuit_breaker_threshold:
                   type: integer
                   minimum: 0
@@ -435,6 +473,130 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
+  /api/endpoints/export:
+    get:
+      tags: [Endpoints]
+      summary: Export declarative GitOps endpoint manifest (secrets redacted)
+      security:
+        - bearerAuth: []
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Portable hookguard/v1 manifest
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version:
+                    type: string
+                    example: hookguard/v1
+                  exported_at:
+                    type: string
+                    format: date-time
+                  organization_id:
+                    type: string
+                    format: uuid
+                  endpoints:
+                    type: array
+                    items:
+                      type: object
+
+  /api/endpoints/sync:
+    post:
+      tags: [Endpoints]
+      summary: Declaratively sync endpoints from a hookguard/v1 GitOps manifest (supports dry_run)
+      security:
+        - bearerAuth: []
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [endpoints]
+              properties:
+                version:
+                  type: string
+                  example: hookguard/v1
+                dry_run:
+                  type: boolean
+                  default: false
+                endpoints:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        '200':
+          description: Sync diff or applied summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version:
+                    type: string
+                  dry_run:
+                    type: boolean
+                  summary:
+                    type: object
+                  changes:
+                    type: array
+                    items:
+                      type: object
+
+  /api/playground/simulate:
+    post:
+      tags: [Endpoints]
+      summary: Dry-run evaluate declarative filter rules and idempotency key extraction
+      security:
+        - bearerAuth: []
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                provider:
+                  type: string
+                headers:
+                  type: object
+                payload:
+                  oneOf:
+                    - type: string
+                    - type: object
+                filter_rules:
+                  type: object
+                  nullable: true
+                dedupe_window_sec:
+                  type: integer
+      responses:
+        '200':
+          description: Simulation outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  provider:
+                    type: string
+                  event_type:
+                    type: string
+                    nullable: true
+                  idempotency_key:
+                    type: string
+                  filter_matched:
+                    type: boolean
+                  filter_reason:
+                    type: string
+                    nullable: true
+                  delivery_outcome:
+                    type: string
+                    enum: [DELIVER, FILTERED]
 
   /api/endpoints/{id}/events:
     get:
@@ -1105,11 +1267,23 @@ components:
           type: boolean
         ingress_provider:
           type: string
-          enum: [generic, stripe, github, shopify, slack, standard_webhooks, linear]
+          enum: [generic, stripe, github, shopify, slack, standard_webhooks, linear, discord, paddle, twitch, gitlab, sentry]
         ingress_timestamp_tolerance_sec:
           type: integer
+        ingress_dedupe_window_sec:
+          type: integer
+        delivery_filter_rules:
+          type: object
+          nullable: true
+        delivery_timeout_ms:
+          type: integer
+          nullable: true
         outbound_signing_enabled:
           type: boolean
+        outbound_custom_header_keys:
+          type: array
+          items:
+            type: string
         ingress_hmac_previous_active:
           type: boolean
         ingress_hmac_secret_previous_expires_at:

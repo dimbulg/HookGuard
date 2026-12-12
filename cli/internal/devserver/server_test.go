@@ -93,4 +93,62 @@ func TestDevServer_VerifyForwardAndReplay(t *testing.T) {
 	if hits.Load() != 2 {
 		t.Fatalf("expected 2 total hits after replay, got %d", hits.Load())
 	}
+
+	// 4. Edit & Replay via UI API should deliver overridden payload
+	editedPayload := `{"edited":true,"amount":9999}`
+	editBody, _ := json.Marshal(map[string]any{"payload": editedPayload})
+	editResp, err := http.Post(uiSrv.URL+"/api/events/"+accepted["delivery_id"]+"/replay", "application/json", bytes.NewReader(editBody))
+	if err != nil {
+		t.Fatalf("edit replay failed: %v", err)
+	}
+	editResp.Body.Close()
+	if editResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on edit replay, got %d", editResp.StatusCode)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected 3 total hits after edited replay, got %d", hits.Load())
+	}
+}
+
+func TestDevServer_PerSlugRouting(t *testing.T) {
+	var billingHits, ciHits atomic.Int32
+	billingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		billingHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer billingSrv.Close()
+	ciSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		ciHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ciSrv.Close()
+
+	srv := New(Config{
+		Routes: map[string][]string{
+			"stripe": {billingSrv.URL},
+			"github": {ciSrv.URL},
+		},
+		Output: io.Discard,
+	})
+	ingressSrv := httptest.NewServer(srv.IngressHandler())
+	defer ingressSrv.Close()
+
+	resp, err := http.Post(ingressSrv.URL+"/i/stripe", "application/json", bytes.NewBufferString(`{"type":"invoice.paid"}`))
+	if err != nil {
+		t.Fatalf("post stripe failed: %v", err)
+	}
+	resp.Body.Close()
+	resp2, err := http.Post(ingressSrv.URL+"/i/github", "application/json", bytes.NewBufferString(`{"ref":"refs/heads/main"}`))
+	if err != nil {
+		t.Fatalf("post github failed: %v", err)
+	}
+	resp2.Body.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && (billingHits.Load() < 1 || ciHits.Load() < 1) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if billingHits.Load() != 1 || ciHits.Load() != 1 {
+		t.Fatalf("expected 1 hit per routed service, got billing=%d ci=%d", billingHits.Load(), ciHits.Load())
+	}
 }

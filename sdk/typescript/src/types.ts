@@ -10,7 +10,7 @@ export type AuthPermission =
   | 'audit:read'
   | 'session:logout';
 
-export type DeliveryStatus = 'PENDING' | 'SUCCESS' | 'FAILED' | 'PENDING_RETRY' | 'RETRY_IN_PROGRESS';
+export type DeliveryStatus = 'PENDING' | 'SUCCESS' | 'FAILED' | 'FILTERED' | 'PENDING_RETRY' | 'RETRY_IN_PROGRESS';
 export type PayloadEncoding = 'utf8' | 'base64' | 'unavailable';
 export type IngressProvider =
   | 'generic'
@@ -19,7 +19,24 @@ export type IngressProvider =
   | 'shopify'
   | 'slack'
   | 'standard_webhooks'
-  | 'linear';
+  | 'linear'
+  | 'discord'
+  | 'paddle'
+  | 'twitch'
+  | 'gitlab'
+  | 'sentry';
+
+export type EndpointFilterCondition = {
+  path: string;
+  op: 'eq' | 'neq' | 'exists' | 'not_exists' | 'prefix' | 'contains' | 'in' | 'gt' | 'gte' | 'lt' | 'lte';
+  value?: unknown;
+};
+
+export type EndpointFilterRules = {
+  match_mode?: 'all' | 'any';
+  event_types?: string[];
+  conditions?: EndpointFilterCondition[];
+};
 
 export type ErrorResponse = {
   error: string;
@@ -28,6 +45,7 @@ export type ErrorResponse = {
 
 export type IngestAccepted = {
   delivery_id: string;
+  deduplicated?: boolean;
 };
 
 export type AuthIdentity = {
@@ -48,7 +66,11 @@ export type Endpoint = {
   hmac_enabled: boolean;
   ingress_provider?: IngressProvider;
   ingress_timestamp_tolerance_sec?: number | null;
+  ingress_dedupe_window_sec?: number | null;
+  delivery_filter_rules?: EndpointFilterRules | null;
+  delivery_timeout_ms?: number | null;
   outbound_signing_enabled?: boolean;
+  outbound_custom_header_keys?: string[];
   ingress_signature_header: string | null;
   ingress_hmac_previous_active: boolean;
   ingress_hmac_secret_previous_expires_at: string | null;
@@ -63,13 +85,18 @@ export type Endpoint = {
 };
 
 export type CreateEndpointRequest = {
+  slug?: string;
   target_url: string;
   fanout_target_urls?: string[] | string;
   ingress_provider?: IngressProvider;
   ingress_timestamp_tolerance_sec?: number;
+  ingress_dedupe_window_sec?: number;
+  delivery_filter_rules?: EndpointFilterRules | null;
+  delivery_timeout_ms?: number;
   ingress_hmac_secret?: string;
   ingress_signature_header?: string;
   outbound_signing_secret?: string;
+  outbound_custom_headers?: Record<string, string>;
   ingress_ip_allowlist?: string[] | string;
   ingress_content_type_allowlist?: string[] | string;
   ingress_method_allowlist?: string[] | string;
@@ -85,9 +112,13 @@ export type UpdateEndpointRequest = {
   fanout_target_urls?: string[] | string;
   ingress_provider?: IngressProvider;
   ingress_timestamp_tolerance_sec?: number;
+  ingress_dedupe_window_sec?: number;
+  delivery_filter_rules?: EndpointFilterRules | null;
+  delivery_timeout_ms?: number | null;
   ingress_hmac_secret?: string | null;
   ingress_signature_header?: string | null;
   outbound_signing_secret?: string | null;
+  outbound_custom_headers?: Record<string, string> | null;
   ingress_ip_allowlist?: string[] | string;
   ingress_content_type_allowlist?: string[] | string;
   ingress_method_allowlist?: string[] | string;
@@ -95,6 +126,53 @@ export type UpdateEndpointRequest = {
   ingress_rate_limit_rps?: number | null;
   delivery_circuit_breaker_threshold?: number;
   delivery_circuit_breaker_open_seconds?: number;
+};
+
+export type ExportEndpointsManifest = {
+  version: 'hookguard/v1';
+  exported_at: string;
+  organization_id: string;
+  endpoints: Array<Record<string, unknown>>;
+};
+
+export type SyncEndpointsRequest = {
+  version?: 'hookguard/v1';
+  dry_run?: boolean;
+  endpoints: Array<Record<string, unknown>>;
+};
+
+export type SyncEndpointsResponse = {
+  version: 'hookguard/v1';
+  dry_run: boolean;
+  summary: {
+    created: number;
+    updated: number;
+    unchanged: number;
+  };
+  changes: Array<{
+    slug: string;
+    action: 'create' | 'update' | 'unchanged';
+    id?: string;
+  }>;
+};
+
+export type SimulatePlaygroundRequest = {
+  provider?: IngressProvider;
+  headers?: Record<string, string | string[]>;
+  payload?: string | Record<string, unknown>;
+  filter_rules?: EndpointFilterRules | null;
+  dedupe_window_sec?: number;
+};
+
+export type SimulatePlaygroundResponse = {
+  provider: IngressProvider;
+  event_type: string | null;
+  idempotency_key: string;
+  dedupe_enabled: boolean;
+  dedupe_window_sec: number;
+  filter_matched: boolean;
+  filter_reason: string | null;
+  delivery_outcome: 'DELIVER' | 'FILTERED';
 };
 
 export type DeleteEndpointResponse = {
@@ -113,6 +191,7 @@ export type DeliverySummary = {
   total: number;
   success: number;
   failed: number;
+  filtered?: number;
   pending: number;
   manual: number;
   last_status: string | null;
@@ -123,6 +202,7 @@ export type DeliverySummary = {
 export type EventListItem = {
   id: string;
   http_method: string;
+  idempotency_key?: string | null;
   payload_size_bytes: number;
   created_at: string;
   has_payload: boolean;
@@ -149,7 +229,7 @@ export type ListEndpointEventsQuery = {
   cursor_event_id?: string;
   from?: string;
   to?: string;
-  status?: 'all' | 'failed' | 'pending' | 'successful' | 'manual';
+  status?: 'all' | 'failed' | 'pending' | 'successful' | 'manual' | 'filtered';
   search?: string;
   include_payload_preview?: boolean;
 };

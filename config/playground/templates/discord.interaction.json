@@ -1,0 +1,11 @@
+{
+  "id": "12457890__TIMESTAMP_UNIX__",
+  "type": 2,
+  "application_id": "100000000000000000",
+  "data": {
+    "name": "deploy-status",
+    "options": [
+      { "name": "env", "value": "production" }
+    ]
+  }
+}

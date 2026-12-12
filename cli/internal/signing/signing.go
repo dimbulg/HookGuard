@@ -1,6 +1,7 @@
 package signing
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -22,6 +23,11 @@ const (
 	ProviderSlack            = "slack"
 	ProviderStandardWebhooks = "standard_webhooks"
 	ProviderLinear           = "linear"
+	ProviderDiscord          = "discord"
+	ProviderPaddle           = "paddle"
+	ProviderTwitch           = "twitch"
+	ProviderGitLab           = "gitlab"
+	ProviderSentry           = "sentry"
 	ProviderAgent            = "agent"
 )
 
@@ -54,6 +60,16 @@ func NormalizeProvider(raw string) string {
 		return ProviderStandardWebhooks
 	case ProviderLinear:
 		return ProviderLinear
+	case ProviderDiscord:
+		return ProviderDiscord
+	case ProviderPaddle:
+		return ProviderPaddle
+	case ProviderTwitch:
+		return ProviderTwitch
+	case ProviderGitLab:
+		return ProviderGitLab
+	case ProviderSentry:
+		return ProviderSentry
 	case ProviderAgent:
 		return ProviderAgent
 	default:
@@ -75,9 +91,36 @@ func DefaultHeader(provider string) string {
 		return "webhook-signature"
 	case ProviderLinear:
 		return "Linear-Signature"
+	case ProviderDiscord:
+		return "X-Signature-Ed25519"
+	case ProviderPaddle:
+		return "Paddle-Signature"
+	case ProviderTwitch:
+		return "Twitch-Eventsub-Message-Signature"
+	case ProviderGitLab:
+		return "X-Gitlab-Token"
+	case ProviderSentry:
+		return "Sentry-Hook-Signature"
 	default:
 		return "X-HookGuard-Signature-256"
 	}
+}
+
+func deriveEd25519Keypair(raw string) (ed25519.PublicKey, ed25519.PrivateKey) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(raw), "0x")
+	if decoded, err := hex.DecodeString(trimmed); err == nil {
+		if len(decoded) == ed25519.PrivateKeySize {
+			priv := ed25519.PrivateKey(decoded)
+			return priv.Public().(ed25519.PublicKey), priv
+		}
+		if len(decoded) == ed25519.SeedSize {
+			priv := ed25519.NewKeyFromSeed(decoded)
+			return priv.Public().(ed25519.PublicKey), priv
+		}
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(raw)))
+	priv := ed25519.NewKeyFromSeed(sum[:])
+	return priv.Public().(ed25519.PublicKey), priv
 }
 
 func RandomHex(n int) string {
@@ -132,6 +175,16 @@ func SamplePayload(provider string, now time.Time) []byte {
 		return []byte(fmt.Sprintf(`{"type":"invoice.paid","timestamp":"%s","data":{"id":"inv_%s","customer_id":"cus_demo","amount_cents":9900,"currency":"USD"}}`, iso, id))
 	case ProviderLinear:
 		return []byte(fmt.Sprintf(`{"action":"create","type":"Issue","createdAt":"%s","webhookTimestamp":%d,"data":{"id":"lin_%s","identifier":"ENG-404","title":"Verify billing webhook idempotency","priority":1}}`, iso, ts*1000, id))
+	case ProviderDiscord:
+		return []byte(fmt.Sprintf(`{"id":"12457890%d","type":2,"application_id":"100000000000000000","data":{"name":"deploy-status","options":[{"name":"env","value":"production"}]}}`, ts))
+	case ProviderPaddle:
+		return []byte(fmt.Sprintf(`{"event_id":"evt_%s","event_type":"transaction.completed","occurred_at":"%s","data":{"id":"txn_%s","currency_code":"USD","status":"completed"}}`, id, iso, id))
+	case ProviderTwitch:
+		return []byte(fmt.Sprintf(`{"subscription":{"id":"sub_%s","type":"channel.follow","version":"2"},"event":{"user_login":"hookguard_dev","broadcaster_user_login":"acme_live"}}`, id))
+	case ProviderGitLab:
+		return []byte(fmt.Sprintf(`{"object_kind":"pipeline","object_attributes":{"id":%d,"ref":"main","status":"success"},"project":{"path_with_namespace":"acme/hookguard"}}`, ts))
+	case ProviderSentry:
+		return []byte(fmt.Sprintf(`{"action":"created","data":{"issue":{"id":"iss_%s","title":"TimeoutError in billing webhook","level":"error"}}}`, id))
 	case ProviderAgent:
 		return []byte(fmt.Sprintf(`{"id":"evt_%s","type":"agent.workflow.completed","created":"%s","source":"hookguard.cli","data":{"run_id":"run_%s","status":"completed","summary":"Verified webhook delivery"}}`, id, iso, id))
 	default:
@@ -146,7 +199,7 @@ func SignRequest(provider string, secret string, payload []byte, now time.Time) 
 	}
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
-	headers.Set("User-Agent", "HookGuard-CLI/0.2.0")
+	headers.Set("User-Agent", "HookGuard-CLI/0.3.0")
 
 	sigHeader := DefaultHeader(norm)
 	ts := strconv.FormatInt(now.UTC().Unix(), 10)
@@ -195,6 +248,42 @@ func SignRequest(provider string, secret string, payload []byte, now time.Time) 
 	case ProviderLinear:
 		headers.Set("Linear-Event", "Issue")
 		headers.Set("Linear-Delivery", id)
+		if secret != "" {
+			sig := hex.EncodeToString(computeHMAC([]byte(secret), payload))
+			headers.Set(sigHeader, sig)
+		}
+	case ProviderDiscord:
+		headers.Set("X-Signature-Timestamp", ts)
+		headers.Set("X-HookGuard-Event", "APPLICATION_COMMAND")
+		if secret != "" {
+			_, priv := deriveEd25519Keypair(secret)
+			sig := ed25519.Sign(priv, append([]byte(ts), payload...))
+			headers.Set(sigHeader, hex.EncodeToString(sig))
+		}
+	case ProviderPaddle:
+		if secret != "" {
+			sig := hex.EncodeToString(computeHMAC([]byte(secret), []byte(ts+":"+string(payload))))
+			headers.Set(sigHeader, fmt.Sprintf("ts=%s;h1=%s", ts, sig))
+		}
+	case ProviderTwitch:
+		msgID := "tw_" + id
+		tsRFC := now.UTC().Format(time.RFC3339Nano)
+		headers.Set("Twitch-Eventsub-Message-Id", msgID)
+		headers.Set("Twitch-Eventsub-Message-Timestamp", tsRFC)
+		headers.Set("Twitch-Eventsub-Subscription-Type", "channel.follow")
+		if secret != "" {
+			sig := hex.EncodeToString(computeHMAC([]byte(secret), []byte(msgID+tsRFC+string(payload))))
+			headers.Set(sigHeader, "sha256="+sig)
+		}
+	case ProviderGitLab:
+		headers.Set("X-Gitlab-Event", "Pipeline Hook")
+		headers.Set("X-Gitlab-Event-UUID", "gl-"+id)
+		if secret != "" {
+			headers.Set(sigHeader, secret)
+		}
+	case ProviderSentry:
+		headers.Set("Sentry-Hook-Resource", "issue")
+		headers.Set("Request-ID", "req_"+id)
 		if secret != "" {
 			sig := hex.EncodeToString(computeHMAC([]byte(secret), payload))
 			headers.Set(sigHeader, sig)
@@ -346,6 +435,102 @@ func VerifyRequest(provider string, secret string, headers http.Header, payload 
 			}
 		}
 		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Standard Webhooks signature mismatch"}
+
+	case ProviderDiscord:
+		tsRaw := strings.TrimSpace(headers.Get("X-Signature-Timestamp"))
+		if tsRaw == "" {
+			return VerifyResult{Valid: false, Reason: "signature_missing", Details: "Missing X-Signature-Timestamp header"}
+		}
+		if _, ok := checkTS(tsRaw); !ok {
+			return VerifyResult{Valid: false, Reason: "signature_timestamp_expired", Details: "Discord timestamp outside tolerance window"}
+		}
+		sigBytes, err := hex.DecodeString(rawSig)
+		if err != nil || len(sigBytes) != ed25519.SignatureSize {
+			return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Malformed Ed25519 signature"}
+		}
+		msg := append([]byte(tsRaw), payload...)
+		trimmedKey := strings.TrimPrefix(strings.TrimSpace(secret), "0x")
+		if rawHex, hexErr := hex.DecodeString(trimmedKey); hexErr == nil && len(rawHex) == ed25519.PublicKeySize {
+			if ed25519.Verify(ed25519.PublicKey(rawHex), msg, sigBytes) {
+				return VerifyResult{Valid: true, Reason: "verified", Details: "Valid Discord Ed25519 signature"}
+			}
+		}
+		pub, _ := deriveEd25519Keypair(secret)
+		if ed25519.Verify(pub, msg, sigBytes) {
+			return VerifyResult{Valid: true, Reason: "verified", Details: "Valid Discord Ed25519 signature"}
+		}
+		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Discord Ed25519 signature mismatch"}
+
+	case ProviderPaddle:
+		var tsRaw string
+		var candidates [][]byte
+		for _, part := range strings.Split(strings.ReplaceAll(rawSig, ",", ";"), ";") {
+			kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+			if len(kv) != 2 {
+				continue
+			}
+			if kv[0] == "ts" {
+				tsRaw = strings.TrimSpace(kv[1])
+			} else if kv[0] == "h1" {
+				if dec, err := hex.DecodeString(strings.TrimSpace(kv[1])); err == nil && len(dec) == sha256.Size {
+					candidates = append(candidates, dec)
+				}
+			}
+		}
+		if tsRaw == "" || len(candidates) == 0 {
+			return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Malformed Paddle-Signature header"}
+		}
+		if _, ok := checkTS(tsRaw); !ok {
+			return VerifyResult{Valid: false, Reason: "signature_timestamp_expired", Details: "Paddle timestamp outside tolerance window"}
+		}
+		expected := computeHMAC([]byte(secret), []byte(tsRaw+":"+string(payload)))
+		for _, c := range candidates {
+			if hmac.Equal(c, expected) {
+				return VerifyResult{Valid: true, Reason: "verified", Details: "Valid Paddle HMAC-SHA256 signature"}
+			}
+		}
+		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Paddle HMAC digest mismatch"}
+
+	case ProviderTwitch:
+		msgID := strings.TrimSpace(headers.Get("Twitch-Eventsub-Message-Id"))
+		tsRaw := strings.TrimSpace(headers.Get("Twitch-Eventsub-Message-Timestamp"))
+		if msgID == "" || tsRaw == "" {
+			return VerifyResult{Valid: false, Reason: "signature_missing", Details: "Missing Twitch EventSub ID or timestamp header"}
+		}
+		parsedTS, err := time.Parse(time.RFC3339Nano, tsRaw)
+		if err != nil {
+			parsedTS, err = time.Parse(time.RFC3339, tsRaw)
+		}
+		if err != nil {
+			return VerifyResult{Valid: false, Reason: "signature_timestamp_expired", Details: "Invalid Twitch RFC3339 timestamp"}
+		}
+		diff := now.UTC().Sub(parsedTS.UTC())
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > tolerance {
+			return VerifyResult{Valid: false, Reason: "signature_timestamp_expired", Details: "Twitch timestamp outside tolerance window"}
+		}
+		if !strings.HasPrefix(strings.ToLower(rawSig), "sha256=") {
+			return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Twitch signature must start with sha256="}
+		}
+		dec, err := hex.DecodeString(rawSig[len("sha256="):])
+		if err != nil || len(dec) != sha256.Size {
+			return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Malformed Twitch signature hex"}
+		}
+		expected := computeHMAC([]byte(secret), []byte(msgID+tsRaw+string(payload)))
+		if hmac.Equal(dec, expected) {
+			return VerifyResult{Valid: true, Reason: "verified", Details: "Valid Twitch EventSub HMAC-SHA256 signature"}
+		}
+		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Twitch HMAC digest mismatch"}
+
+	case ProviderGitLab:
+		a := sha256.Sum256([]byte(rawSig))
+		b := sha256.Sum256([]byte(secret))
+		if hmac.Equal(a[:], b[:]) {
+			return VerifyResult{Valid: true, Reason: "verified", Details: "Valid GitLab webhook token"}
+		}
+		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "GitLab token mismatch"}
 
 	default:
 		trimmed := rawSig

@@ -1,6 +1,6 @@
 image:
   registry: ghcr.io/dimbulg
-  tag: "0.2.0"
+  tag: "0.3.0"
   pullPolicy: IfNotPresent
 
 # Reference an existing Kubernetes Secret containing:
@@ -43,6 +43,9 @@ forwarder:
     FORWARDER_RETRY_BASE_DELAY_SEC: "30"
     FORWARDER_ENDPOINT_RPS: "50"
     FORWARDER_ENDPOINT_MAX_INFLIGHT: "10"
+    HOOKGUARD_ALERT_WEBHOOK_URL: ""
+    HOOKGUARD_ALERT_FORMAT: "auto"
+    HOOKGUARD_ALERT_COOLDOWN_SEC: "60"
   resources:
     requests:
       cpu: 100m

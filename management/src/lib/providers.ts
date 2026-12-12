@@ -5,7 +5,12 @@ export type IngressProvider =
   | 'shopify'
   | 'slack'
   | 'standard_webhooks'
-  | 'linear';
+  | 'linear'
+  | 'discord'
+  | 'paddle'
+  | 'twitch'
+  | 'gitlab'
+  | 'sentry';
 
 export interface ProviderPreset {
   id: IngressProvider;
@@ -182,6 +187,122 @@ export const INGRESS_PROVIDERS: readonly ProviderPreset[] = [
         identifier: 'ENG-412',
         title: 'Monitor payment webhook p99 latency',
         priority: 2,
+      },
+    },
+  },
+  {
+    id: 'discord',
+    label: 'Discord (Ed25519)',
+    shortLabel: 'Discord',
+    defaultHeader: 'X-Signature-Ed25519',
+    supportsTimestampTolerance: true,
+    signatureSpec: 'Ed25519Verify(public_key_hex, "<X-Signature-Timestamp><body>", X-Signature-Ed25519)',
+    secretPlaceholder: '64-char hex Ed25519 public key',
+    sampleEventType: 'APPLICATION_COMMAND',
+    sampleHeaders: {
+      'X-HookGuard-Event': 'APPLICATION_COMMAND',
+    },
+    samplePayload: {
+      id: '1245789012345678901',
+      type: 2,
+      application_id: '100000000000000000',
+      data: {
+        name: 'deploy-status',
+        options: [{ name: 'env', value: 'production' }],
+      },
+    },
+  },
+  {
+    id: 'paddle',
+    label: 'Paddle Billing',
+    shortLabel: 'Paddle',
+    defaultHeader: 'Paddle-Signature',
+    supportsTimestampTolerance: true,
+    signatureSpec: 'Paddle-Signature: ts=<unix>;h1=<hex(HMAC-SHA256(secret, "<ts>:<body>"))>',
+    secretPlaceholder: 'pdl_ntfset_...',
+    sampleEventType: 'transaction.completed',
+    sampleHeaders: {},
+    samplePayload: {
+      event_id: 'evt_01h9x7q8w9e0r1t2y3u4',
+      event_type: 'transaction.completed',
+      occurred_at: '2026-12-12T08:00:00Z',
+      data: {
+        id: 'txn_01h9x7q8',
+        currency_code: 'USD',
+        status: 'completed',
+      },
+    },
+  },
+  {
+    id: 'twitch',
+    label: 'Twitch EventSub',
+    shortLabel: 'Twitch',
+    defaultHeader: 'Twitch-Eventsub-Message-Signature',
+    supportsTimestampTolerance: true,
+    signatureSpec: 'Twitch-Eventsub-Message-Signature: sha256=<hex(HMAC-SHA256(secret, "<id><rfc3339_ts><body>"))>',
+    secretPlaceholder: 'twitch_eventsub_secret',
+    sampleEventType: 'channel.follow',
+    sampleHeaders: {
+      'Twitch-Eventsub-Subscription-Type': 'channel.follow',
+    },
+    samplePayload: {
+      subscription: {
+        id: 'f1c2a387-161a-49f9-a165-0f21d7a4e1c4',
+        type: 'channel.follow',
+        version: '2',
+      },
+      event: {
+        user_login: 'hookguard_dev',
+        broadcaster_user_login: 'acme_live',
+      },
+    },
+  },
+  {
+    id: 'gitlab',
+    label: 'GitLab',
+    shortLabel: 'GitLab',
+    defaultHeader: 'X-Gitlab-Token',
+    supportsTimestampTolerance: false,
+    signatureSpec: 'X-Gitlab-Token: constant-time shared token check with rotation grace window',
+    secretPlaceholder: 'gitlab_webhook_token',
+    sampleEventType: 'Pipeline Hook',
+    sampleHeaders: {
+      'X-Gitlab-Event': 'Pipeline Hook',
+      'X-Gitlab-Event-UUID': '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d',
+    },
+    samplePayload: {
+      object_kind: 'pipeline',
+      object_attributes: {
+        id: 4208,
+        ref: 'main',
+        status: 'success',
+      },
+      project: {
+        path_with_namespace: 'acme/hookguard',
+      },
+    },
+  },
+  {
+    id: 'sentry',
+    label: 'Sentry',
+    shortLabel: 'Sentry',
+    defaultHeader: 'Sentry-Hook-Signature',
+    supportsTimestampTolerance: false,
+    signatureSpec: 'Sentry-Hook-Signature: <hex(HMAC-SHA256(client_secret, body))>',
+    secretPlaceholder: 'sentry_client_secret',
+    sampleEventType: 'issue',
+    sampleHeaders: {
+      'Sentry-Hook-Resource': 'issue',
+      'Request-ID': 'req_sentry_9921',
+    },
+    samplePayload: {
+      action: 'created',
+      data: {
+        issue: {
+          id: '5510293',
+          title: 'TimeoutError: downstream billing target exceeded 5s',
+          level: 'error',
+        },
       },
     },
   },

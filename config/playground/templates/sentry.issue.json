@@ -1,0 +1,10 @@
+{
+  "action": "created",
+  "data": {
+    "issue": {
+      "id": "iss___EVENT_ID__",
+      "title": "TimeoutError: downstream billing target exceeded 5s",
+      "level": "error"
+    }
+  }
+}

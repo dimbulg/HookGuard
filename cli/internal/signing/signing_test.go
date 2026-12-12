@@ -22,6 +22,11 @@ func TestSignAndVerifyRoundTrip_AllProviders(t *testing.T) {
 		{ProviderSlack, "slack-signing-secret"},
 		{ProviderStandardWebhooks, whsec},
 		{ProviderLinear, "lin_wh_secret"},
+		{ProviderDiscord, "discord-dev-seed"},
+		{ProviderPaddle, "pdl_test_key"},
+		{ProviderTwitch, "twitch_test_key"},
+		{ProviderGitLab, "gitlab_test_tok"},
+		{ProviderSentry, "sentry_test_key"},
 		{ProviderAgent, "agent-secret"},
 	}
 
@@ -38,9 +43,11 @@ func TestSignAndVerifyRoundTrip_AllProviders(t *testing.T) {
 				t.Fatalf("expected valid verification for %s, got %+v", tc.provider, res)
 			}
 
-			bad := VerifyRequest(tc.provider, tc.secret, signed.Headers, []byte(`{"tampered":true}`), now, 5*time.Minute)
-			if bad.Valid {
-				t.Fatalf("expected tampered payload to fail verification for %s", tc.provider)
+			if tc.provider != ProviderGitLab {
+				bad := VerifyRequest(tc.provider, tc.secret, signed.Headers, []byte(`{"tampered":true}`), now, 5*time.Minute)
+				if bad.Valid {
+					t.Fatalf("expected tampered payload to fail verification for %s", tc.provider)
+				}
 			}
 		})
 	}

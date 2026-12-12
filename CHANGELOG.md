@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-12
+
+Flagship gateway intelligence, asymmetric cryptography, declarative GitOps, and developer-experience release.
+
+### Added
+
+- **12-Provider Edge Cryptographic Verification including Asymmetric Ed25519 (`ingress/providers.go`):**
+  - Added native edge verifiers (with key-rotation grace windows) for **Discord** (asymmetric **Ed25519** via stdlib `crypto/ed25519` + `X-Signature-Timestamp` replay tolerance), **Paddle Billing** (`Paddle-Signature: ts=...;h1=...` + replay check), **Twitch EventSub** (`Twitch-Eventsub-Message-Signature` + RFC3339 replay check), **GitLab** (constant-time SHA-256 digest token check on `X-Gitlab-Token`), and **Sentry** (`Sentry-Hook-Signature`) alongside Stripe, GitHub, Shopify, Slack, Standard Webhooks, Linear, and Generic HMAC.
+- **Durable Edge Idempotency & Replay Deduplication (`ingress/dedupe.go`):**
+  - Added per-endpoint `ingress_dedupe_window_sec` (0–86400s) and `events.idempotency_key` (with partial PostgreSQL index) plus automatic provider delivery-ID extraction (`Idempotency-Key`, `webhook-id`, `X-GitHub-Delivery`, `X-Shopify-Webhook-Id`, `Linear-Delivery`, `Twitch-Eventsub-Message-Id`, `X-Gitlab-Event-UUID`, `Request-ID`, Stripe/Paddle/Slack JSON `id`/`event_id`, and SHA-256 fallback).
+  - Duplicate retries inside the configured window return `202 Accepted` with `{"delivery_id": "<original_id>", "deduplicated": true}` without re-queuing duplicate downstream side effects.
+- **Declarative Content-Based Event Filtering, Encrypted Custom Outbound Headers & Per-Endpoint Timeouts (`forwarder/filter.go`, `management/src/lib/filterRules.ts`):**
+  - Filter inbound traffic by `event_types` wildcards (`payment_intent.*`, `invoice.paid`) and ReDoS-safe JSON dot-path predicates (`eq`, `neq`, `exists`, `not_exists`, `prefix`, `contains`, `in`, `gt`, `gte`, `lt`, `lte`, `match_mode: all|any`).
+  - Non-matching webhooks are stored durably and marked terminal `FILTERED` (also recognized by daily partition retention) without consuming retries or polluting the DLQ; manual operator replays bypass filters cleanly.
+  - Added AES-256-GCM encrypted `outbound_custom_headers` (exposing only `outbound_custom_header_keys` over the API) and per-endpoint `delivery_timeout_ms` (`500`–`30000` ms).
+- **Proactive Operational Incident Alert Sinks (`forwarder/alerts.go`):**
+  - Non-blocking, SSRF-validated, cooldown-deduplicated alerts (`HOOKGUARD_ALERT_WEBHOOK_URL`) auto-formatted for **Slack Block Kit**, **Discord Embeds**, **PagerDuty Events v2**, or generic JSON webhooks whenever deliveries enter the DLQ or a circuit breaker opens.
+- **Declarative GitOps Config-as-Code & Custom Slugs:**
+  - Added optional custom `slug` (`^[a-zA-Z0-9_-]{3,32}$`) on `POST /api/endpoints`, `GET /api/endpoints/export` (secret-redacted `hookguard/v1` manifest), `POST /api/endpoints/sync` (atomic transactional create/update/unchanged with `dry_run: true`, RBAC, SSRF checks, and audit logging), and CLI `hookguard export` / `hookguard apply -f <manifest.json> [--dry-run]` with local `${ENV_VAR}` secret expansion.
+- **Live Filter & Dedupe Simulator + Control Plane UI Upgrades:**
+  - Added `POST /api/playground/simulate` and interactive **Live Filter & Dedupe Simulator** in `/playground`, 12-provider modal with Ed25519 generator, custom slug, dedupe presets, filter builder, `Filtered` Explorer tab & `idempotency_key` display, and 1-click **Export GitOps** on `/` (`127.72 KB / 180 KB` gzip).
+- **Upgraded `hookguard dev`, Universal Installer & 15-Tool MCP Server:**
+  - Added repeatable `--route <slug>=<target_url>`, live search, and **Edit & Replay** in the embedded `:4040` inspector UI.
+  - Added SHA-256 verified POSIX installer `scripts/install.sh` and automatic Go submodule tags (`cli/v*`, `sdk/go/v*`) in `.github/workflows/release.yml` so both `curl ... | sh` and `go install ...@latest` work cleanly.
+  - Expanded `@hookguard/mcp-server` from 12 to **15 tools** (`hookguard_export_config`, `hookguard_simulate_filter`, `hookguard_configure_endpoint_rules`) and synced OpenAPI 3.1.0 + TypeScript, Go, and Python SDKs (`0.3.0`).
+
 ## [0.2.0] - 2026-12-12
 
 Major developer-experience, protocol-interop, and production-readiness release turning HookGuard into a complete open-source inbound webhook gateway ecosystem.

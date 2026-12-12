@@ -1,14 +1,92 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { ChevronDown, KeyRound, Loader2, Shield, Sparkles, X } from "lucide-react";
-import type { Endpoint } from "@/components/hookguard/types";
+import { ChevronDown, Filter, KeyRound, Loader2, Plus, Shield, Sparkles, Trash2, X } from "lucide-react";
+import type { Endpoint, EndpointFilterCondition } from "@/components/hookguard/types";
 import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME, readBrowserCookie } from "@/lib/csrf";
 import {
   getProviderPreset,
   INGRESS_PROVIDERS,
   type IngressProvider,
 } from "@/lib/providers";
+
+const FILTER_OPS: EndpointFilterCondition["op"][] = [
+  "eq",
+  "neq",
+  "exists",
+  "not_exists",
+  "prefix",
+  "contains",
+  "in",
+  "gt",
+  "gte",
+  "lt",
+  "lte",
+];
+
+type ConditionDraft = {
+  path: string;
+  op: EndpointFilterCondition["op"];
+  value: string;
+};
+
+function parseConditionValue(op: EndpointFilterCondition["op"], raw: string): unknown {
+  const trimmed = raw.trim();
+  if (op === "exists" || op === "not_exists") return undefined;
+  if (op === "in") {
+    return trimmed
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  if (op === "gt" || op === "gte" || op === "lt" || op === "lte") {
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : trimmed;
+  }
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (trimmed !== "" && !Number.isNaN(Number(trimmed)) && /^-?\d+(\.\d+)?$/.test(trimmed)) {
+    return Number(trimmed);
+  }
+  return trimmed;
+}
+
+function formatConditionValue(val: unknown): string {
+  if (val === undefined || val === null) return "";
+  if (Array.isArray(val)) return val.map((v) => String(v)).join(", ");
+  return String(val);
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function generateEd25519KeypairHex(): Promise<{ publicHex: string; note: string }> {
+  try {
+    if (typeof window !== "undefined" && window.crypto?.subtle?.generateKey) {
+      const pair = (await window.crypto.subtle.generateKey(
+        { name: "Ed25519" } as AlgorithmIdentifier,
+        true,
+        ["sign", "verify"],
+      )) as CryptoKeyPair;
+      const rawPub = new Uint8Array(await window.crypto.subtle.exportKey("raw", pair.publicKey));
+      return {
+        publicHex: bytesToHex(rawPub),
+        note: "Generated Ed25519 public key via Web Crypto.",
+      };
+    }
+  } catch {
+    // Fallback for browsers without Web Crypto Ed25519
+  }
+  const bytes = new Uint8Array(32);
+  if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  }
+  return {
+    publicHex: bytesToHex(bytes),
+    note: "Generated 32-byte hex test key.",
+  };
+}
 
 interface EndpointFormModalProps {
   isOpen: boolean;
@@ -50,13 +128,21 @@ export function EndpointFormModal({
 }: EndpointFormModalProps) {
   const isEditing = Boolean(endpoint);
 
+  const [customSlug, setCustomSlug] = useState("");
   const [targetUrl, setTargetUrl] = useState("");
   const [fanoutTargetsText, setFanoutTargetsText] = useState("");
   const [provider, setProvider] = useState<IngressProvider>("generic");
   const [hmacSecret, setHmacSecret] = useState("");
   const [signatureHeader, setSignatureHeader] = useState("X-HookGuard-Signature-256");
   const [timestampToleranceText, setTimestampToleranceText] = useState("300");
+  const [dedupeWindowText, setDedupeWindowText] = useState("0");
   const [outboundSigningSecret, setOutboundSigningSecret] = useState("");
+  const [filterEventTypesText, setFilterEventTypesText] = useState("");
+  const [filterMatchMode, setFilterMatchMode] = useState<"all" | "any">("all");
+  const [filterConditions, setFilterConditions] = useState<ConditionDraft[]>([]);
+  const [customHeadersText, setCustomHeadersText] = useState("");
+  const [deliveryTimeoutMsText, setDeliveryTimeoutMsText] = useState("");
+  const [keyGenHint, setKeyGenHint] = useState<string | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [ipAllowlistText, setIPAllowlistText] = useState("");
   const [contentTypeAllowlistText, setContentTypeAllowlistText] = useState("");
@@ -72,13 +158,29 @@ export function EndpointFormModal({
     if (!isOpen) return;
     if (endpoint) {
       const preset = getProviderPreset(endpoint.ingress_provider);
+      setCustomSlug(endpoint.slug);
       setTargetUrl(endpoint.target_url);
       setFanoutTargetsText((endpoint.fanout_target_urls ?? []).join("\n"));
       setProvider(preset.id);
       setHmacSecret("");
       setSignatureHeader(endpoint.ingress_signature_header ?? preset.defaultHeader);
       setTimestampToleranceText(String(endpoint.ingress_timestamp_tolerance_sec ?? 300));
+      setDedupeWindowText(String(endpoint.ingress_dedupe_window_sec ?? 0));
       setOutboundSigningSecret("");
+      setFilterEventTypesText((endpoint.delivery_filter_rules?.event_types ?? []).join(", "));
+      setFilterMatchMode(endpoint.delivery_filter_rules?.match_mode === "any" ? "any" : "all");
+      setFilterConditions(
+        (endpoint.delivery_filter_rules?.conditions ?? []).map((c) => ({
+          path: c.path,
+          op: c.op,
+          value: formatConditionValue(c.value),
+        })),
+      );
+      setCustomHeadersText("");
+      setDeliveryTimeoutMsText(
+        endpoint.delivery_timeout_ms != null ? String(endpoint.delivery_timeout_ms) : "",
+      );
+      setKeyGenHint(null);
       setIPAllowlistText((endpoint.ingress_ip_allowlist ?? []).join(", "));
       setContentTypeAllowlistText((endpoint.ingress_content_type_allowlist ?? []).join(", "));
       setMethodAllowlistText((endpoint.ingress_method_allowlist ?? []).join(", "));
@@ -101,13 +203,21 @@ export function EndpointFormModal({
       setShowAdvanced(false);
       setError(null);
     } else {
+      setCustomSlug("");
       setTargetUrl("");
       setFanoutTargetsText("");
       setProvider("generic");
       setHmacSecret("");
       setSignatureHeader("X-HookGuard-Signature-256");
       setTimestampToleranceText("300");
+      setDedupeWindowText("0");
       setOutboundSigningSecret("");
+      setFilterEventTypesText("");
+      setFilterMatchMode("all");
+      setFilterConditions([]);
+      setCustomHeadersText("");
+      setDeliveryTimeoutMsText("");
+      setKeyGenHint(null);
       setIPAllowlistText("");
       setContentTypeAllowlistText("");
       setMethodAllowlistText("");
@@ -158,6 +268,79 @@ export function EndpointFormModal({
         ),
         ingress_method_allowlist: parseListInput(methodAllowlistText).map((v) => v.toUpperCase()),
       };
+
+      if (!isEditing && customSlug.trim()) {
+        if (!/^[a-zA-Z0-9_-]{3,32}$/.test(customSlug.trim())) {
+          setError("Custom slug must be 3-32 characters using letters, numbers, '-' or '_'.");
+          setIsSubmitting(false);
+          return;
+        }
+        payload.slug = customSlug.trim();
+      }
+
+      const dedupeSec = Number(dedupeWindowText.trim() || "0");
+      if (!Number.isInteger(dedupeSec) || dedupeSec < 0 || dedupeSec > 86400) {
+        setError("Deduplication window must be an integer between 0 and 86400 seconds.");
+        setIsSubmitting(false);
+        return;
+      }
+      payload.ingress_dedupe_window_sec = dedupeSec;
+
+      const parsedEventTypes = parseListInput(filterEventTypesText);
+      const parsedConditions: EndpointFilterCondition[] = [];
+      for (const cond of filterConditions) {
+        const path = cond.path.trim();
+        if (!path) continue;
+        const entry: EndpointFilterCondition = { path, op: cond.op };
+        if (cond.op !== "exists" && cond.op !== "not_exists") {
+          entry.value = parseConditionValue(cond.op, cond.value);
+        }
+        parsedConditions.push(entry);
+      }
+      if (parsedEventTypes.length > 0 || parsedConditions.length > 0) {
+        payload.delivery_filter_rules = {
+          match_mode: filterMatchMode,
+          ...(parsedEventTypes.length > 0 ? { event_types: parsedEventTypes } : {}),
+          ...(parsedConditions.length > 0 ? { conditions: parsedConditions } : {}),
+        };
+      } else if (isEditing) {
+        payload.delivery_filter_rules = null;
+      }
+
+      if (deliveryTimeoutMsText.trim()) {
+        const timeoutMs = Number(deliveryTimeoutMsText.trim());
+        if (!Number.isInteger(timeoutMs) || timeoutMs < 500 || timeoutMs > 30000) {
+          setError("Delivery timeout must be between 500 and 30000 ms.");
+          setIsSubmitting(false);
+          return;
+        }
+        payload.delivery_timeout_ms = timeoutMs;
+      } else if (isEditing) {
+        payload.delivery_timeout_ms = null;
+      }
+
+      if (customHeadersText.trim()) {
+        const headerMap: Record<string, string> = {};
+        for (const rawLine of customHeadersText.split("\n")) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          const colonIdx = line.indexOf(":");
+          if (colonIdx <= 0) {
+            setError(`Invalid custom header line "${line}". Use "Header-Name: value".`);
+            setIsSubmitting(false);
+            return;
+          }
+          const hName = line.slice(0, colonIdx).trim();
+          const hVal = line.slice(colonIdx + 1).trim();
+          if (!hName || !hVal) {
+            setError(`Custom header "${line}" requires both name and value.`);
+            setIsSubmitting(false);
+            return;
+          }
+          headerMap[hName] = hVal;
+        }
+        payload.outbound_custom_headers = headerMap;
+      }
 
       const fanoutList = parseListInput(fanoutTargetsText);
       if (isEditing || fanoutList.length > 0) {
@@ -303,25 +486,41 @@ export function EndpointFormModal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-5">
-          <div>
-            <label htmlFor="endpoint-target-url" className="mb-1.5 block text-xs font-medium text-slate-200">
-              Primary Target URL
-            </label>
-            <input
-              id="endpoint-target-url"
-              type="url"
-              required
-              autoFocus
-              disabled={!canManage || isSubmitting}
-              value={targetUrl}
-              onChange={(e) => setTargetUrl(e.target.value)}
-              placeholder="https://api.yourapp.com/webhooks/payments"
-              className="h-10 w-full rounded-lg border border-white/15 bg-[#060911] px-3 font-mono text-sm text-white placeholder:text-slate-500 outline-none focus:border-acid-green/60 focus:ring-2 focus:ring-acid-green/20"
-            />
-            <p className="mt-1 text-[11px] text-slate-400">
-              SSRF-protected outbound destination. Private IPs and loopback addresses are blocked by default.
-            </p>
+          <div className="grid gap-3 sm:grid-cols-[1fr_200px]">
+            <div>
+              <label htmlFor="endpoint-target-url" className="mb-1.5 block text-xs font-medium text-slate-200">
+                Primary Target URL
+              </label>
+              <input
+                id="endpoint-target-url"
+                type="url"
+                required
+                autoFocus
+                disabled={!canManage || isSubmitting}
+                value={targetUrl}
+                onChange={(e) => setTargetUrl(e.target.value)}
+                placeholder="https://api.yourapp.com/webhooks/payments"
+                className="h-10 w-full rounded-lg border border-white/15 bg-[#060911] px-3 font-mono text-sm text-white placeholder:text-slate-500 outline-none focus:border-acid-green/60 focus:ring-2 focus:ring-acid-green/20"
+              />
+            </div>
+            <div>
+              <label htmlFor="endpoint-slug" className="mb-1.5 block text-xs font-medium text-slate-200">
+                Custom Slug (optional)
+              </label>
+              <input
+                id="endpoint-slug"
+                type="text"
+                disabled={isEditing || !canManage || isSubmitting}
+                value={customSlug}
+                onChange={(e) => setCustomSlug(e.target.value)}
+                placeholder="stripe-billing"
+                className="h-10 w-full rounded-lg border border-white/15 bg-[#060911] px-3 font-mono text-sm text-white placeholder:text-slate-500 outline-none focus:border-acid-green/60 disabled:opacity-60"
+              />
+            </div>
           </div>
+          <p className="-mt-3 text-[11px] text-slate-400">
+            SSRF-protected outbound destination. Leave slug blank to auto-generate a random route under <code className="font-mono text-slate-300">/i/{"{slug}"}</code>.
+          </p>
 
           <div className="rounded-xl border border-white/10 bg-[#080d17] p-4">
             <div className="mb-2.5 flex items-center justify-between gap-2">
@@ -355,20 +554,41 @@ export function EndpointFormModal({
 
             <div className="mt-3 grid gap-3 sm:grid-cols-2">
               <div>
-                <label htmlFor="endpoint-hmac-secret" className="mb-1 block text-xs text-slate-300">
-                  {isEditing && endpoint?.hmac_enabled
-                    ? "Replace Ingress Signing Secret (leave blank to keep)"
-                    : "Ingress Signing Secret (optional)"}
-                </label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label htmlFor="endpoint-hmac-secret" className="block text-xs text-slate-300">
+                    {provider === "discord"
+                      ? isEditing && endpoint?.hmac_enabled
+                        ? "Replace Ed25519 Public Key (hex)"
+                        : "Ed25519 Public Key (64-char hex)"
+                      : isEditing && endpoint?.hmac_enabled
+                        ? "Replace Ingress Signing Secret (leave blank to keep)"
+                        : "Ingress Signing Secret (optional)"}
+                  </label>
+                  {provider === "discord" ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const generated = await generateEd25519KeypairHex();
+                        setHmacSecret(generated.publicHex);
+                        setKeyGenHint(generated.note);
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-indigo-400/35 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+                    >
+                      <Sparkles className="h-2.5 w-2.5" />
+                      Gen Ed25519
+                    </button>
+                  ) : null}
+                </div>
                 <input
                   id="endpoint-hmac-secret"
-                  type="password"
+                  type={provider === "discord" ? "text" : "password"}
                   value={hmacSecret}
                   onChange={(e) => setHmacSecret(e.target.value)}
                   placeholder={activePreset.secretPlaceholder}
                   disabled={!canManage || isSubmitting}
                   className="h-9 w-full rounded-lg border border-white/15 bg-[#060911] px-3 font-mono text-xs text-white placeholder:text-slate-500 outline-none focus:border-acid-green/60"
                 />
+                {keyGenHint ? <p className="mt-1 text-[10px] text-indigo-200">{keyGenHint}</p> : null}
               </div>
 
               <div>
@@ -438,13 +658,165 @@ export function EndpointFormModal({
             </p>
           </div>
 
+          <div className="rounded-xl border border-white/10 bg-[#080d17] p-4">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
+                <Filter className="h-3.5 w-3.5 text-cyan-300" />
+                Edge Deduplication &amp; Event Filtering
+              </span>
+              <div className="flex items-center gap-1">
+                {[
+                  { label: "Off", sec: "0" },
+                  { label: "5m", sec: "300" },
+                  { label: "1h", sec: "3600" },
+                  { label: "24h", sec: "86400" },
+                ].map((preset) => (
+                  <button
+                    key={preset.sec}
+                    type="button"
+                    onClick={() => setDedupeWindowText(preset.sec)}
+                    className={`rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                      dedupeWindowText === preset.sec
+                        ? "border-cyan-400/50 bg-cyan-400/15 text-cyan-200"
+                        : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="endpoint-dedupe-sec" className="mb-1 block text-xs text-slate-300">
+                  Idempotency Dedupe Window (seconds)
+                </label>
+                <input
+                  id="endpoint-dedupe-sec"
+                  type="number"
+                  min={0}
+                  max={86400}
+                  value={dedupeWindowText}
+                  onChange={(e) => setDedupeWindowText(e.target.value)}
+                  disabled={!canManage || isSubmitting}
+                  className="h-9 w-full rounded-lg border border-white/15 bg-[#060911] px-2.5 font-mono text-xs text-white outline-none focus:border-acid-green/60"
+                />
+              </div>
+              <div>
+                <label htmlFor="endpoint-filter-events" className="mb-1 block text-xs text-slate-300">
+                  Allowed Event Types (glob patterns)
+                </label>
+                <input
+                  id="endpoint-filter-events"
+                  type="text"
+                  value={filterEventTypesText}
+                  onChange={(e) => setFilterEventTypesText(e.target.value)}
+                  placeholder="payment_intent.*, invoice.paid"
+                  disabled={!canManage || isSubmitting}
+                  className="h-9 w-full rounded-lg border border-white/15 bg-[#060911] px-2.5 font-mono text-xs text-white placeholder:text-slate-500 outline-none focus:border-acid-green/60"
+                />
+              </div>
+            </div>
+
+            <div className="mt-3">
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-xs text-slate-300">JSON Payload Filter Conditions</span>
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label="Filter match mode"
+                    value={filterMatchMode}
+                    onChange={(e) => setFilterMatchMode(e.target.value as "all" | "any")}
+                    className="h-6 rounded border border-white/15 bg-[#060911] px-1.5 text-[11px] text-slate-200"
+                  >
+                    <option value="all">Match ALL</option>
+                    <option value="any">Match ANY</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFilterConditions((cur) => [...cur, { path: "", op: "eq", value: "" }])
+                    }
+                    className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-white/10"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Add rule
+                  </button>
+                </div>
+              </div>
+              {filterConditions.length > 0 ? (
+                <div className="space-y-1.5">
+                  {filterConditions.map((cond, idx) => (
+                    <div key={idx} className="grid grid-cols-[1fr_105px_1fr_auto] gap-1.5">
+                      <input
+                        type="text"
+                        value={cond.path}
+                        onChange={(e) =>
+                          setFilterConditions((cur) =>
+                            cur.map((c, i) => (i === idx ? { ...c, path: e.target.value } : c)),
+                          )
+                        }
+                        placeholder="data.object.currency"
+                        className="h-8 rounded border border-white/15 bg-[#060911] px-2 font-mono text-[11px] text-white"
+                      />
+                      <select
+                        aria-label={`Condition ${idx + 1} operator`}
+                        value={cond.op}
+                        onChange={(e) =>
+                          setFilterConditions((cur) =>
+                            cur.map((c, i) =>
+                              i === idx
+                                ? { ...c, op: e.target.value as EndpointFilterCondition["op"] }
+                                : c,
+                            ),
+                          )
+                        }
+                        className="h-8 rounded border border-white/15 bg-[#060911] px-1.5 font-mono text-[11px] text-slate-200"
+                      >
+                        {FILTER_OPS.map((op) => (
+                          <option key={op} value={op}>
+                            {op}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        disabled={cond.op === "exists" || cond.op === "not_exists"}
+                        value={cond.value}
+                        onChange={(e) =>
+                          setFilterConditions((cur) =>
+                            cur.map((c, i) => (i === idx ? { ...c, value: e.target.value } : c)),
+                          )
+                        }
+                        placeholder={cond.op === "in" ? "usd, eur" : "usd"}
+                        className="h-8 rounded border border-white/15 bg-[#060911] px-2 font-mono text-[11px] text-white disabled:opacity-40"
+                      />
+                      <button
+                        type="button"
+                        aria-label={`Remove condition ${idx + 1}`}
+                        onClick={() => setFilterConditions((cur) => cur.filter((_, i) => i !== idx))}
+                        className="rounded border border-white/10 p-1.5 text-slate-400 hover:text-rose-300"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-500">
+                  Non-matching webhooks are stored in PostgreSQL and marked FILTERED without retries or DLQ noise.
+                </p>
+              )}
+            </div>
+          </div>
+
           <div>
             <button
               type="button"
               onClick={() => setShowAdvanced((v) => !v)}
               className="flex w-full items-center justify-between rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/[0.06]"
             >
-              <span>Fanout Targets, Rate Limits &amp; Circuit Breaker</span>
+              <span>Fanout Targets, Custom Headers, Timeout, Rate Limits &amp; Circuit Breaker</span>
               <ChevronDown className={`h-4 w-4 transition-transform ${showAdvanced ? "rotate-180" : ""}`} />
             </button>
 
@@ -454,7 +826,7 @@ export function EndpointFormModal({
                   <label htmlFor="endpoint-fanout" className="mb-1 block text-xs text-slate-300">
                     Additional Fanout Target URLs (one per line)
                   </label>
-                  <textarea
+                    <textarea
                     id="endpoint-fanout"
                     rows={2}
                     value={fanoutTargetsText}
@@ -462,6 +834,40 @@ export function EndpointFormModal({
                     placeholder="https://analytics.yourapp.com/webhooks"
                     className="w-full rounded-lg border border-white/15 bg-[#060911] p-2.5 font-mono text-xs text-white placeholder:text-slate-500 outline-none focus:border-acid-green/60"
                   />
+                </div>
+                <div className="grid gap-3 sm:grid-cols-[1fr_160px]">
+                  <div>
+                    <label htmlFor="endpoint-custom-headers" className="mb-1 block text-xs text-slate-300">
+                      Encrypted Outbound Custom Headers (Header-Name: value per line)
+                    </label>
+                    <textarea
+                      id="endpoint-custom-headers"
+                      rows={2}
+                      value={customHeadersText}
+                      onChange={(e) => setCustomHeadersText(e.target.value)}
+                      placeholder={
+                        endpoint?.outbound_custom_header_keys?.length
+                          ? `Configured keys: ${endpoint.outbound_custom_header_keys.join(", ")} (enter lines to replace)`
+                          : "X-Internal-Source: hookguard-edge"
+                      }
+                      className="w-full rounded-lg border border-white/15 bg-[#060911] p-2 font-mono text-xs text-white placeholder:text-slate-500 outline-none focus:border-acid-green/60"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="endpoint-timeout-ms" className="mb-1 block text-xs text-slate-300">
+                      Delivery Timeout (ms)
+                    </label>
+                    <input
+                      id="endpoint-timeout-ms"
+                      type="number"
+                      min={500}
+                      max={30000}
+                      value={deliveryTimeoutMsText}
+                      onChange={(e) => setDeliveryTimeoutMsText(e.target.value)}
+                      placeholder="10000"
+                      className="h-9 w-full rounded-lg border border-white/15 bg-[#060911] px-2.5 font-mono text-xs text-white placeholder:text-slate-500 outline-none focus:border-acid-green/60"
+                    />
+                  </div>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div>

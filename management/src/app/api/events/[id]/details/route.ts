@@ -67,6 +67,7 @@ export async function GET(
             `SELECT
                 e.id,
                 e.http_method,
+                e.idempotency_key,
                 e.headers,
                 e.query_params,
                 COALESCE(p.encryption_version, e.encryption_version) AS encryption_version,
@@ -163,6 +164,7 @@ export async function GET(
             endpoint_slug: row.slug,
             endpoint_target_url: row.target_url,
             http_method: row.http_method,
+            idempotency_key: row.idempotency_key ?? null,
             headers,
             query_params:
                 row.query_params && typeof row.query_params === 'object' ? row.query_params : {},

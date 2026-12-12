@@ -3,7 +3,8 @@ import pool from '@/lib/db';
 import { isIP } from 'net';
 import { validateSSRFSafe } from '@/lib/ssrf';
 import { encryptEndpointSecret } from '@/lib/endpointSecretCrypto';
-import { getProviderPreset, normalizeIngressProvider } from '@/lib/providers';
+import { getProviderPreset, INGRESS_PROVIDERS, normalizeIngressProvider } from '@/lib/providers';
+import { validateFilterRules, validateOutboundCustomHeaders } from '@/lib/filterRules';
 import {
     getRequestAuthRole,
     getRequestEndpointScope,
@@ -28,6 +29,11 @@ const MIN_DELIVERY_CIRCUIT_BREAKER_OPEN_SECONDS = 1;
 const MAX_DELIVERY_CIRCUIT_BREAKER_OPEN_SECONDS = 86_400;
 const MIN_TIMESTAMP_TOLERANCE_SEC = 5;
 const MAX_TIMESTAMP_TOLERANCE_SEC = 86_400;
+const MAX_DEDUPE_WINDOW_SEC = 86_400;
+const MIN_DELIVERY_TIMEOUT_MS = 500;
+const MAX_DELIVERY_TIMEOUT_MS = 30_000;
+const ED25519_HEX_REGEX = /^(?:0x)?(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{128})$/;
+const SUPPORTED_PROVIDERS_LIST = INGRESS_PROVIDERS.map((p) => p.id).join(', ');
 
 const ENDPOINT_SELECT_SQL = `
 SELECT
@@ -39,7 +45,11 @@ SELECT
     ingress_signature_header,
     COALESCE(ingress_provider, 'generic') AS ingress_provider,
     COALESCE(ingress_timestamp_tolerance_sec, 300) AS ingress_timestamp_tolerance_sec,
+    COALESCE(ingress_dedupe_window_sec, 0) AS ingress_dedupe_window_sec,
+    delivery_filter_rules,
+    delivery_timeout_ms,
     (outbound_signing_secret_encrypted IS NOT NULL) AS outbound_signing_enabled,
+    COALESCE(outbound_custom_header_keys, ARRAY[]::TEXT[]) AS outbound_custom_header_keys,
     COALESCE(ingress_ip_allowlist, ARRAY[]::TEXT[]) AS ingress_ip_allowlist,
     COALESCE(ingress_content_type_allowlist, ARRAY[]::TEXT[]) AS ingress_content_type_allowlist,
     COALESCE(ingress_method_allowlist, ARRAY[]::TEXT[]) AS ingress_method_allowlist,
@@ -280,7 +290,7 @@ export async function PATCH(
             const parsedProvider = normalizeIngressProvider(body.ingress_provider);
             if (!parsedProvider) {
                 return NextResponse.json(
-                    { error: 'Invalid ingress_provider. Supported: generic, stripe, github, shopify, slack, standard_webhooks, linear' },
+                    { error: `Invalid ingress_provider. Supported: ${SUPPORTED_PROVIDERS_LIST}` },
                     { status: 400 },
                 );
             }
@@ -289,6 +299,64 @@ export async function PATCH(
             changedFields.push('ingress_provider');
             if (!('ingress_signature_header' in body) && existing.hmac_enabled) {
                 pushSet('ingress_signature_header', getProviderPreset(parsedProvider).defaultHeader);
+            }
+        }
+
+        if ('ingress_dedupe_window_sec' in body) {
+            const parsed = parseOptionalInt(
+                body.ingress_dedupe_window_sec,
+                'ingress_dedupe_window_sec',
+                0,
+                MAX_DEDUPE_WINDOW_SEC,
+            );
+            if (parsed.error) return NextResponse.json({ error: parsed.error }, { status: 400 });
+            pushSet('ingress_dedupe_window_sec', parsed.value ?? 0);
+            changedFields.push('ingress_dedupe_window_sec');
+        }
+
+        if ('delivery_filter_rules' in body) {
+            const parsed = validateFilterRules(body.delivery_filter_rules);
+            if (parsed.error) return NextResponse.json({ error: parsed.error }, { status: 400 });
+            pushSet('delivery_filter_rules', parsed.value ? JSON.stringify(parsed.value) : null);
+            changedFields.push('delivery_filter_rules');
+        }
+
+        if ('delivery_timeout_ms' in body) {
+            const parsed = parseOptionalInt(
+                body.delivery_timeout_ms,
+                'delivery_timeout_ms',
+                MIN_DELIVERY_TIMEOUT_MS,
+                MAX_DELIVERY_TIMEOUT_MS,
+            );
+            if (parsed.error) return NextResponse.json({ error: parsed.error }, { status: 400 });
+            pushSet('delivery_timeout_ms', parsed.value);
+            changedFields.push('delivery_timeout_ms');
+        }
+
+        if ('outbound_custom_headers' in body) {
+            const parsed = validateOutboundCustomHeaders(body.outbound_custom_headers);
+            if (parsed.error) return NextResponse.json({ error: parsed.error }, { status: 400 });
+            if (!parsed.headers) {
+                pushSet('outbound_custom_headers_encrypted', null);
+                pushSet('outbound_custom_headers_nonce', null);
+                pushSet('outbound_custom_headers_encryption_version', null);
+                pushSet('outbound_custom_header_keys', []);
+                changedFields.push('outbound_custom_headers_cleared');
+            } else {
+                try {
+                    const encrypted = encryptEndpointSecret(JSON.stringify(parsed.headers));
+                    pushSet('outbound_custom_headers_encrypted', encrypted.ciphertext);
+                    pushSet('outbound_custom_headers_nonce', encrypted.nonce);
+                    pushSet('outbound_custom_headers_encryption_version', encrypted.version);
+                    pushSet('outbound_custom_header_keys', parsed.keys);
+                    changedFields.push('outbound_custom_headers');
+                } catch (err) {
+                    console.error('Failed to encrypt outbound_custom_headers:', err);
+                    return NextResponse.json(
+                        { error: 'Server misconfigured: HOOKGUARD_ENCRYPTION_KEY is required for outbound_custom_headers' },
+                        { status: 500 },
+                    );
+                }
             }
         }
 
@@ -338,6 +406,12 @@ export async function PATCH(
                 if (secret.length > MAX_SECRET_BYTES) {
                     return NextResponse.json(
                         { error: `ingress_hmac_secret is too long (max ${MAX_SECRET_BYTES} characters)` },
+                        { status: 400 },
+                    );
+                }
+                if (effectiveProvider === 'discord' && !ED25519_HEX_REGEX.test(secret)) {
+                    return NextResponse.json(
+                        { error: 'Discord provider requires a 64-character hex Ed25519 public key (or 128-char hex keypair)' },
                         { status: 400 },
                     );
                 }

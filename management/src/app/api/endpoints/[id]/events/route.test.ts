@@ -54,7 +54,7 @@ describe('GET /api/endpoints/[id]/events', () => {
 
     expect(response.status).toBe(400);
     expect(payload).toMatchObject({
-      error: 'status must be one of all, failed, pending, successful, manual',
+      error: 'status must be one of all, failed, pending, successful, manual, filtered',
     });
     expect(dbQueryMock).not.toHaveBeenCalled();
   });

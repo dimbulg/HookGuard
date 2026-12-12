@@ -39,7 +39,7 @@ function formatError(error: unknown) {
 export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer {
   const server = new McpServer({
     name: 'hookguard',
-    version: '0.2.0',
+    version: '0.3.0',
   });
 
   server.registerTool(
@@ -163,7 +163,7 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
           .regex(UUID_REGEX, 'endpoint_id must be a valid UUID')
           .describe('UUID of the endpoint.'),
         status: z
-          .enum(['all', 'failed', 'pending', 'successful', 'manual'])
+          .enum(['all', 'failed', 'pending', 'successful', 'manual', 'filtered'])
           .optional()
           .describe('Optional delivery status filter (default: all).'),
         search: z
@@ -538,9 +538,34 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
           .url()
           .describe('Public SSRF-safe downstream URL to forward webhooks to.'),
         ingress_provider: z
-          .enum(['generic', 'stripe', 'github', 'shopify', 'slack', 'standard_webhooks', 'linear'])
+          .enum([
+            'generic',
+            'stripe',
+            'github',
+            'shopify',
+            'slack',
+            'standard_webhooks',
+            'linear',
+            'discord',
+            'paddle',
+            'twitch',
+            'gitlab',
+            'sentry',
+          ])
           .default('generic')
           .describe('Inbound signature verification preset (default: generic).'),
+        slug: z
+          .string()
+          .regex(/^[a-zA-Z0-9_-]{3,32}$/, 'slug must be 3-32 alphanumeric/dash/underscore chars')
+          .optional()
+          .describe('Optional custom endpoint slug (auto-generated if omitted).'),
+        ingress_dedupe_window_sec: z
+          .number()
+          .int()
+          .min(0)
+          .max(86400)
+          .optional()
+          .describe('Optional edge deduplication window in seconds (0 = disabled).'),
         delivery_circuit_breaker_threshold: z
           .number()
           .int()
@@ -560,7 +585,14 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
         openWorldHint: false,
       },
     },
-    async ({ target_url, ingress_provider, delivery_circuit_breaker_threshold, confirm }) => {
+    async ({
+      target_url,
+      ingress_provider,
+      slug,
+      ingress_dedupe_window_sec,
+      delivery_circuit_breaker_threshold,
+      confirm,
+    }) => {
       try {
         if (!confirm) {
           return jsonToolResult({
@@ -568,6 +600,8 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
             action: 'hookguard_create_endpoint',
             target_url,
             ingress_provider,
+            ...(slug ? { slug } : {}),
+            ...(ingress_dedupe_window_sec != null ? { ingress_dedupe_window_sec } : {}),
             delivery_circuit_breaker_threshold: delivery_circuit_breaker_threshold ?? 0,
             message:
               'Dry-run safety check: endpoint was NOT created. Re-call with confirm=true to create this endpoint.',
@@ -576,6 +610,8 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
         const created = await client.createEndpoint({
           target_url,
           ingress_provider,
+          ...(slug ? { slug } : {}),
+          ...(ingress_dedupe_window_sec != null ? { ingress_dedupe_window_sec } : {}),
           ...(delivery_circuit_breaker_threshold != null
             ? { delivery_circuit_breaker_threshold }
             : {}),
@@ -626,6 +662,185 @@ export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer 
           });
         }
         const updated = await client.updateEndpoint(endpoint_id, { is_active });
+        return jsonToolResult({ dry_run: false, ...updated });
+      } catch (error) {
+        return formatError(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'hookguard_export_config',
+    {
+      title: 'Export Declarative GitOps Endpoint Config',
+      description:
+        'Export all configured endpoints in the authenticated organization as a portable hookguard/v1 GitOps manifest (redacting all secret material).',
+      inputSchema: {},
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      try {
+        const manifest = await client.exportConfig();
+        return jsonToolResult(manifest);
+      } catch (error) {
+        return formatError(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'hookguard_simulate_filter',
+    {
+      title: 'Simulate Webhook Filter & Idempotency Rules',
+      description:
+        'Dry-run evaluate event_types globs, JSON path filter conditions, and edge idempotency key extraction against sample headers and payload without sending any network request.',
+      inputSchema: {
+        provider: z
+          .enum([
+            'generic',
+            'stripe',
+            'github',
+            'shopify',
+            'slack',
+            'standard_webhooks',
+            'linear',
+            'discord',
+            'paddle',
+            'twitch',
+            'gitlab',
+            'sentry',
+          ])
+          .default('generic')
+          .describe('Webhook provider format for event-type & idempotency extraction.'),
+        headers: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe('Optional sample HTTP headers.'),
+        payload: z
+          .union([z.string(), z.record(z.string(), z.unknown())])
+          .describe('Sample webhook JSON payload (string or object).'),
+        filter_rules: z
+          .record(z.string(), z.unknown())
+          .nullable()
+          .optional()
+          .describe('Optional declarative delivery_filter_rules object to test.'),
+        dedupe_window_sec: z
+          .number()
+          .int()
+          .min(0)
+          .max(86400)
+          .optional()
+          .describe('Optional deduplication window in seconds.'),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ provider, headers, payload, filter_rules, dedupe_window_sec }) => {
+      try {
+        const result = await client.simulateFilter({
+          provider,
+          headers,
+          payload,
+          filter_rules: filter_rules ?? null,
+          dedupe_window_sec,
+        });
+        return jsonToolResult(result);
+      } catch (error) {
+        return formatError(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'hookguard_configure_endpoint_rules',
+    {
+      title: 'Configure Endpoint Filter, Dedupe & Timeout Rules (Guarded Mutation)',
+      description:
+        'Configure or clear delivery_filter_rules, ingress_dedupe_window_sec, and delivery_timeout_ms on a single endpoint. Pass confirm=true to apply; omitting confirm returns a safe dry-run preview.',
+      inputSchema: {
+        endpoint_id: z
+          .string()
+          .regex(UUID_REGEX, 'endpoint_id must be a valid UUID')
+          .describe('UUID of the single endpoint to update.'),
+        ingress_dedupe_window_sec: z
+          .number()
+          .int()
+          .min(0)
+          .max(86400)
+          .optional()
+          .describe('Edge idempotency deduplication window in seconds (0 disables dedupe).'),
+        delivery_filter_rules: z
+          .record(z.string(), z.unknown())
+          .nullable()
+          .optional()
+          .describe('Declarative delivery_filter_rules object (or null to clear filter rules).'),
+        delivery_timeout_ms: z
+          .number()
+          .int()
+          .min(500)
+          .max(30000)
+          .nullable()
+          .optional()
+          .describe('Per-endpoint outbound HTTP timeout in ms (or null for default).'),
+        confirm: z
+          .boolean()
+          .default(false)
+          .describe('Safety guardrail: pass true to apply rules. Defaults to false (dry-run).'),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({
+      endpoint_id,
+      ingress_dedupe_window_sec,
+      delivery_filter_rules,
+      delivery_timeout_ms,
+      confirm,
+    }) => {
+      try {
+        const patchBody: Record<string, unknown> = {};
+        if (ingress_dedupe_window_sec !== undefined) {
+          patchBody.ingress_dedupe_window_sec = ingress_dedupe_window_sec;
+        }
+        if (delivery_filter_rules !== undefined) {
+          patchBody.delivery_filter_rules = delivery_filter_rules;
+        }
+        if (delivery_timeout_ms !== undefined) {
+          patchBody.delivery_timeout_ms = delivery_timeout_ms;
+        }
+        if (Object.keys(patchBody).length === 0) {
+          return jsonToolResult(
+            {
+              error:
+                'Specify at least one of ingress_dedupe_window_sec, delivery_filter_rules, or delivery_timeout_ms.',
+            },
+            true,
+          );
+        }
+        if (!confirm) {
+          return jsonToolResult({
+            dry_run: true,
+            action: 'hookguard_configure_endpoint_rules',
+            endpoint_id,
+            changes: patchBody,
+            message:
+              'Dry-run safety check: endpoint rules were NOT modified. Re-call with confirm=true to apply.',
+          });
+        }
+        const updated = await client.updateEndpoint(endpoint_id, patchBody);
         return jsonToolResult({ dry_run: false, ...updated });
       } catch (error) {
         return formatError(error);

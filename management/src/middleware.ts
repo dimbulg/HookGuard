@@ -155,6 +155,15 @@ function resolveRequiredPermission(pathname: string, method: string): HookGuardP
     if (method === 'POST' && pathname === '/api/endpoints') {
         return 'endpoints:write';
     }
+    if (method === 'GET' && pathname === '/api/endpoints/export') {
+        return 'endpoints:read';
+    }
+    if (method === 'POST' && pathname === '/api/endpoints/sync') {
+        return 'endpoints:write';
+    }
+    if (method === 'POST' && pathname === '/api/playground/simulate') {
+        return 'endpoints:read';
+    }
     if (method === 'GET' && /^\/api\/endpoints\/[^/]+$/.test(pathname)) {
         return 'endpoints:read';
     }

@@ -41,41 +41,98 @@ func NewClient(managementURL, apiKey string) *Client {
 	}
 }
 
+type FilterCondition struct {
+	Path  string `json:"path"`
+	Op    string `json:"op"`
+	Value any    `json:"value,omitempty"`
+}
+
+type FilterRules struct {
+	MatchMode  string            `json:"match_mode,omitempty"`
+	EventTypes []string          `json:"event_types,omitempty"`
+	Conditions []FilterCondition `json:"conditions,omitempty"`
+}
+
 type Endpoint struct {
-	ID                               string   `json:"id"`
-	Slug                             string   `json:"slug"`
-	TargetURL                        string   `json:"target_url"`
-	FanoutTargetURLs                 []string `json:"fanout_target_urls,omitempty"`
-	FanoutTargetCount                int      `json:"fanout_target_count,omitempty"`
-	IsActive                         bool     `json:"is_active"`
-	HMACEnabled                      bool     `json:"hmac_enabled"`
-	IngressProvider                  string   `json:"ingress_provider,omitempty"`
-	IngressTimestampToleranceSec     int      `json:"ingress_timestamp_tolerance_sec,omitempty"`
-	OutboundSigningEnabled           bool     `json:"outbound_signing_enabled,omitempty"`
-	IngressSignatureHeader           *string  `json:"ingress_signature_header"`
-	DeliveryCircuitBreakerThreshold  int      `json:"delivery_circuit_breaker_threshold,omitempty"`
-	DeliveryCircuitBreakerOpenSecond int      `json:"delivery_circuit_breaker_open_seconds,omitempty"`
-	CreatedAt                        string   `json:"created_at"`
+	ID                               string       `json:"id"`
+	Slug                             string       `json:"slug"`
+	TargetURL                        string       `json:"target_url"`
+	FanoutTargetURLs                 []string     `json:"fanout_target_urls,omitempty"`
+	FanoutTargetCount                int          `json:"fanout_target_count,omitempty"`
+	IsActive                         bool         `json:"is_active"`
+	HMACEnabled                      bool         `json:"hmac_enabled"`
+	IngressProvider                  string       `json:"ingress_provider,omitempty"`
+	IngressTimestampToleranceSec     int          `json:"ingress_timestamp_tolerance_sec,omitempty"`
+	IngressDedupeWindowSec           int          `json:"ingress_dedupe_window_sec,omitempty"`
+	DeliveryFilterRules              *FilterRules `json:"delivery_filter_rules,omitempty"`
+	DeliveryTimeoutMs                *int         `json:"delivery_timeout_ms,omitempty"`
+	OutboundSigningEnabled           bool         `json:"outbound_signing_enabled,omitempty"`
+	OutboundCustomHeaderKeys         []string     `json:"outbound_custom_header_keys,omitempty"`
+	IngressSignatureHeader           *string      `json:"ingress_signature_header"`
+	DeliveryCircuitBreakerThreshold  int          `json:"delivery_circuit_breaker_threshold,omitempty"`
+	DeliveryCircuitBreakerOpenSecond int          `json:"delivery_circuit_breaker_open_seconds,omitempty"`
+	CreatedAt                        string       `json:"created_at"`
 }
 
 type CreateEndpointRequest struct {
-	TargetURL                      string   `json:"target_url"`
-	FanoutTargetURLs               []string `json:"fanout_target_urls,omitempty"`
-	IngressProvider                string   `json:"ingress_provider,omitempty"`
-	IngressTimestampToleranceSec   int      `json:"ingress_timestamp_tolerance_sec,omitempty"`
-	IngressHMACSecret              string   `json:"ingress_hmac_secret,omitempty"`
-	IngressSignatureHeader         string   `json:"ingress_signature_header,omitempty"`
-	OutboundSigningSecret          string   `json:"outbound_signing_secret,omitempty"`
-	DeliveryCircuitBreakerThresh   int      `json:"delivery_circuit_breaker_threshold,omitempty"`
-	DeliveryCircuitBreakerOpenSecs int      `json:"delivery_circuit_breaker_open_seconds,omitempty"`
+	Slug                           string            `json:"slug,omitempty"`
+	TargetURL                      string            `json:"target_url"`
+	FanoutTargetURLs               []string          `json:"fanout_target_urls,omitempty"`
+	IngressProvider                string            `json:"ingress_provider,omitempty"`
+	IngressTimestampToleranceSec   int               `json:"ingress_timestamp_tolerance_sec,omitempty"`
+	IngressDedupeWindowSec         int               `json:"ingress_dedupe_window_sec,omitempty"`
+	DeliveryFilterRules            *FilterRules      `json:"delivery_filter_rules,omitempty"`
+	DeliveryTimeoutMs              int               `json:"delivery_timeout_ms,omitempty"`
+	IngressHMACSecret              string            `json:"ingress_hmac_secret,omitempty"`
+	IngressSignatureHeader         string            `json:"ingress_signature_header,omitempty"`
+	OutboundSigningSecret          string            `json:"outbound_signing_secret,omitempty"`
+	OutboundCustomHeaders          map[string]string `json:"outbound_custom_headers,omitempty"`
+	DeliveryCircuitBreakerThresh   int               `json:"delivery_circuit_breaker_threshold,omitempty"`
+	DeliveryCircuitBreakerOpenSecs int               `json:"delivery_circuit_breaker_open_seconds,omitempty"`
 }
 
 type UpdateEndpointRequest struct {
-	TargetURL             *string  `json:"target_url,omitempty"`
-	IsActive              *bool    `json:"is_active,omitempty"`
-	IngressProvider       *string  `json:"ingress_provider,omitempty"`
-	OutboundSigningSecret *string  `json:"outbound_signing_secret,omitempty"`
-	FanoutTargetURLs      []string `json:"fanout_target_urls,omitempty"`
+	TargetURL              *string           `json:"target_url,omitempty"`
+	IsActive               *bool             `json:"is_active,omitempty"`
+	IngressProvider        *string           `json:"ingress_provider,omitempty"`
+	IngressDedupeWindowSec *int              `json:"ingress_dedupe_window_sec,omitempty"`
+	DeliveryFilterRules    *FilterRules      `json:"delivery_filter_rules,omitempty"`
+	DeliveryTimeoutMs      *int              `json:"delivery_timeout_ms,omitempty"`
+	OutboundSigningSecret  *string           `json:"outbound_signing_secret,omitempty"`
+	OutboundCustomHeaders  map[string]string `json:"outbound_custom_headers,omitempty"`
+	FanoutTargetURLs       []string          `json:"fanout_target_urls,omitempty"`
+}
+
+type ExportManifest struct {
+	Version        string           `json:"version"`
+	ExportedAt     string           `json:"exported_at"`
+	OrganizationID string           `json:"organization_id"`
+	Endpoints      []map[string]any `json:"endpoints"`
+}
+
+type SyncResponse struct {
+	Version string `json:"version"`
+	DryRun  bool   `json:"dry_run"`
+	Summary struct {
+		Created   int `json:"created"`
+		Updated   int `json:"updated"`
+		Unchanged int `json:"unchanged"`
+	} `json:"summary"`
+	Changes []struct {
+		Slug   string `json:"slug"`
+		Action string `json:"action"`
+		ID     string `json:"id,omitempty"`
+	} `json:"changes"`
+}
+
+type SimulateResponse struct {
+	Provider        string  `json:"provider"`
+	EventType       *string `json:"event_type"`
+	IdempotencyKey  string  `json:"idempotency_key"`
+	DedupeEnabled   bool    `json:"dedupe_enabled"`
+	FilterMatched   bool    `json:"filter_matched"`
+	FilterReason    *string `json:"filter_reason"`
+	DeliveryOutcome string  `json:"delivery_outcome"`
 }
 
 type QueuedDelivery struct {
@@ -199,5 +256,23 @@ func (c *Client) DiagnoseDLQ(ctx context.Context, deliveryID string, mode string
 		body["mode"] = mode
 	}
 	err := c.doJSON(ctx, c.ManagementURL, http.MethodPost, "/api/dlq/diagnose", nil, body, &out)
+	return out, err
+}
+
+func (c *Client) ExportEndpoints(ctx context.Context) (ExportManifest, error) {
+	var out ExportManifest
+	err := c.doJSON(ctx, c.ManagementURL, http.MethodGet, "/api/endpoints/export", nil, nil, &out)
+	return out, err
+}
+
+func (c *Client) SyncEndpoints(ctx context.Context, manifest map[string]any) (SyncResponse, error) {
+	var out SyncResponse
+	err := c.doJSON(ctx, c.ManagementURL, http.MethodPost, "/api/endpoints/sync", nil, manifest, &out)
+	return out, err
+}
+
+func (c *Client) SimulatePlayground(ctx context.Context, payload map[string]any) (SimulateResponse, error) {
+	var out SimulateResponse
+	err := c.doJSON(ctx, c.ManagementURL, http.MethodPost, "/api/playground/simulate", nil, payload, &out)
 	return out, err
 }

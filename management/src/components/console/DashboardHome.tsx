@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Clock3,
   Copy,
+  Download,
   KeyRound,
   Loader2,
   Pause,
@@ -213,8 +214,37 @@ export function DashboardHome() {
     }
   };
 
+  const handleExportGitOps = async () => {
+    try {
+      const res = await fetch("/api/endpoints/export", { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`Export failed (${res.status})`);
+      }
+      const data = await res.json();
+      const jsonText = JSON.stringify(data, null, 2);
+      const blob = new Blob([jsonText], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "hookguard.endpoints.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      setFeedback(`Exported ${Array.isArray(data?.endpoints) ? data.endpoints.length : 0} endpoint(s) as GitOps manifest.`);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Failed to export GitOps config");
+    }
+  };
+
   const rightSlot = (
     <>
+      <button
+        type="button"
+        onClick={handleExportGitOps}
+        className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-white/[0.04] px-3 py-2 text-sm font-medium text-slate-200 transition-colors hover:bg-white/[0.08]"
+      >
+        <Download className="h-4 w-4" />
+        Export GitOps
+      </button>
       <button
         type="button"
         onClick={() => fetchData()}
@@ -268,7 +298,11 @@ export function DashboardHome() {
           value={summary ? `${summary.success_rate_percent.toFixed(1)}%` : "—"}
           detail={
             summary
-              ? `${formatMaybeNumber(summary.deliveries_success)} / ${formatMaybeNumber(summary.deliveries_total)} delivered`
+              ? `${formatMaybeNumber(summary.deliveries_success)} / ${formatMaybeNumber(summary.deliveries_total)} delivered${
+                  (summary.deliveries_filtered ?? 0) > 0
+                    ? ` · ${formatMaybeNumber(summary.deliveries_filtered)} filtered`
+                    : ""
+                }`
               : "Awaiting telemetry"
           }
           icon={<CheckCircle2 className="h-4 w-4" />}
@@ -423,6 +457,23 @@ export function DashboardHome() {
                           {(endpoint.delivery_circuit_breaker_threshold ?? 0) > 0 ? (
                             <span className="rounded border border-amber-400/30 bg-amber-400/10 px-1.5 py-0.5 text-[11px] text-amber-200">
                               CB:{endpoint.delivery_circuit_breaker_threshold}
+                            </span>
+                          ) : null}
+                          {(endpoint.ingress_dedupe_window_sec ?? 0) > 0 ? (
+                            <span className="rounded border border-cyan-400/30 bg-cyan-400/10 px-1.5 py-0.5 text-[11px] text-cyan-200">
+                              Dedupe {endpoint.ingress_dedupe_window_sec}s
+                            </span>
+                          ) : null}
+                          {endpoint.delivery_filter_rules &&
+                          ((endpoint.delivery_filter_rules.event_types?.length ?? 0) > 0 ||
+                            (endpoint.delivery_filter_rules.conditions?.length ?? 0) > 0) ? (
+                            <span className="rounded border border-violet-400/30 bg-violet-400/10 px-1.5 py-0.5 text-[11px] text-violet-200">
+                              Filtered
+                            </span>
+                          ) : null}
+                          {(endpoint.outbound_custom_header_keys?.length ?? 0) > 0 ? (
+                            <span className="rounded border border-white/15 bg-white/[0.04] px-1.5 py-0.5 text-[11px] text-slate-300">
+                              +{endpoint.outbound_custom_header_keys?.length} hdr
                             </span>
                           ) : null}
                         </div>

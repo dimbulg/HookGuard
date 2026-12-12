@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -102,6 +103,70 @@ func BenchmarkLocalRateLimiterAllow(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if !allowLocalRateLimit("payments-prod", "203.0.113.10", now) {
 			b.Fatal("expected rate limiter allow")
+		}
+	}
+}
+
+func BenchmarkVerifyDiscordEd25519(b *testing.B) {
+	now := time.Unix(1750000000, 0).UTC()
+	ts := strconv.FormatInt(now.Unix(), 10)
+	seed := sha256.Sum256([]byte("bench-discord-seed"))
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	pubHex := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
+	payload := []byte(`{"id":"1234567890","type":2,"data":{"name":"status"}}`)
+	sig := ed25519.Sign(priv, append([]byte(ts), payload...))
+
+	headers := http.Header{}
+	headers.Set("X-Signature-Timestamp", ts)
+	headers.Set("X-Signature-Ed25519", hex.EncodeToString(sig))
+	policy := ingressEndpointPolicy{
+		provider:              providerDiscord,
+		hmacSecrets:           []string{pubHex},
+		timestampToleranceSec: 300,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if res := verifyProviderRequestSignature(policy, headers, payload, now); !res.Valid {
+			b.Fatalf("unexpected Ed25519 failure: %+v", res)
+		}
+	}
+}
+
+func BenchmarkVerifyPaddleSignature(b *testing.B) {
+	now := time.Unix(1750000000, 0).UTC()
+	ts := strconv.FormatInt(now.Unix(), 10)
+	key := "pdl_bench_key"
+	payload := []byte(`{"event_id":"evt_pdl_01","event_type":"transaction.completed"}`)
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(ts + ":" + string(payload)))
+	headers := http.Header{}
+	headers.Set("Paddle-Signature", fmt.Sprintf("ts=%s;h1=%s", ts, hex.EncodeToString(mac.Sum(nil))))
+	policy := ingressEndpointPolicy{
+		provider:              providerPaddle,
+		hmacSecrets:           []string{key},
+		timestampToleranceSec: 300,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if res := verifyProviderRequestSignature(policy, headers, payload, now); !res.Valid {
+			b.Fatalf("unexpected Paddle failure: %+v", res)
+		}
+	}
+}
+
+func BenchmarkExtractIdempotencyKey(b *testing.B) {
+	headers := http.Header{}
+	payload := []byte(`{"id":"evt_3QxDemo9912","type":"payment_intent.succeeded","data":{"object":{"amount":4900}}}`)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if key := extractIdempotencyKey(providerStripe, headers, payload); key == "" {
+			b.Fatal("expected non-empty idempotency key")
 		}
 	}
 }

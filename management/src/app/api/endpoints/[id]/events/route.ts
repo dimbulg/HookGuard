@@ -15,14 +15,16 @@ const EVENT_STATUS_FILTERS = new Set([
     'pending',
     'successful',
     'manual',
+    'filtered',
 ]);
 
-type EventStatusFilter = 'all' | 'failed' | 'pending' | 'successful' | 'manual';
+type EventStatusFilter = 'all' | 'failed' | 'pending' | 'successful' | 'manual' | 'filtered';
 
 type DeliverySummary = {
     total: number;
     success: number;
     failed: number;
+    filtered: number;
     pending: number;
     manual: number;
     last_status: string | null;
@@ -121,6 +123,7 @@ function normalizeDeliverySummary(raw: unknown): DeliverySummary {
         total: toSafeInt(data.total),
         success: toSafeInt(data.success),
         failed: toSafeInt(data.failed),
+        filtered: toSafeInt(data.filtered),
         pending: toSafeInt(data.pending),
         manual: toSafeInt(data.manual),
         last_status:
@@ -165,7 +168,7 @@ export async function GET(
 
         if (!statusFilter) {
             return NextResponse.json(
-                { error: 'status must be one of all, failed, pending, successful, manual' },
+                { error: 'status must be one of all, failed, pending, successful, manual, filtered' },
                 { status: 400 },
             );
         }
@@ -217,6 +220,7 @@ export async function GET(
                 SELECT
                     e.id,
                     e.http_method,
+                    e.idempotency_key,
                     e.payload,
                     e.payload_nonce,
                     e.encryption_version,
@@ -261,6 +265,14 @@ export async function GET(
                         )
                     )
                     OR (
+                        $8::text = 'filtered'
+                        AND EXISTS (
+                            SELECT 1 FROM deliveries d_filtered
+                            WHERE d_filtered.event_id = e.id
+                              AND d_filtered.status = 'FILTERED'
+                        )
+                    )
+                    OR (
                         $8::text = 'successful'
                         AND EXISTS (
                             SELECT 1 FROM deliveries d_success
@@ -289,6 +301,7 @@ export async function GET(
             SELECT
                 se.id,
                 se.http_method,
+                se.idempotency_key,
                 COALESCE(p.encryption_version, se.encryption_version) AS encryption_version,
                 se.payload_size_bytes,
                 (COALESCE(p.payload, se.payload) IS NOT NULL) AS has_payload,
@@ -305,6 +318,7 @@ export async function GET(
                             'total', COUNT(*),
                             'success', COUNT(*) FILTER (WHERE d.status = 'SUCCESS'),
                             'failed', COUNT(*) FILTER (WHERE d.status = 'FAILED'),
+                            'filtered', COUNT(*) FILTER (WHERE d.status = 'FILTERED'),
                             'pending', COUNT(*) FILTER (WHERE d.status IN ('PENDING', 'PENDING_RETRY', 'RETRY_IN_PROGRESS')),
                             'manual', COUNT(*) FILTER (WHERE d.is_manual = true),
                             'last_status', (ARRAY_AGG(d.status ORDER BY d.created_at DESC))[1],
@@ -369,6 +383,7 @@ export async function GET(
             return {
                 id: row.id,
                 http_method: row.http_method,
+                idempotency_key: row.idempotency_key ?? null,
                 payload_size_bytes: payloadSizeBytes,
                 created_at: row.created_at,
                 has_payload: hasPayload,

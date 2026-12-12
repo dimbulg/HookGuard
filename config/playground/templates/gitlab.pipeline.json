@@ -1,0 +1,11 @@
+{
+  "object_kind": "pipeline",
+  "object_attributes": {
+    "id": __ORDER_NUM__,
+    "ref": "main",
+    "status": "success"
+  },
+  "project": {
+    "path_with_namespace": "acme/hookguard"
+  }
+}

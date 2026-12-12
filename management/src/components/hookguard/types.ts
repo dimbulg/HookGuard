@@ -13,7 +13,7 @@ export interface Delivery {
   id: string;
   target_id?: string | null;
   target_url?: string | null;
-  status: "PENDING" | "SUCCESS" | "FAILED" | "PENDING_RETRY" | "RETRY_IN_PROGRESS";
+  status: "PENDING" | "SUCCESS" | "FAILED" | "FILTERED" | "PENDING_RETRY" | "RETRY_IN_PROGRESS";
   response_status_code: number | null;
   response_time_ms: number | null;
   response_body: string | null;
@@ -27,6 +27,7 @@ export interface DeliverySummary {
   total: number;
   success: number;
   failed: number;
+  filtered?: number;
   pending: number;
   manual: number;
   last_status: string | null;
@@ -47,6 +48,7 @@ export interface PayloadPreviewState {
 export interface WebhookEventListItem {
   id: string;
   http_method: string;
+  idempotency_key?: string | null;
   payload_size_bytes: number;
   created_at: string;
   has_payload: boolean;
@@ -63,6 +65,7 @@ export interface WebhookEventDetails {
   endpoint_slug: string;
   endpoint_target_url: string;
   http_method: string;
+  idempotency_key?: string | null;
   headers: Record<string, string[]>;
   query_params: Record<string, string[]>;
   payload_size_bytes: number;
@@ -103,6 +106,18 @@ export interface WebhookEvent {
   deliveries: Delivery[];
 }
 
+export interface EndpointFilterCondition {
+  path: string;
+  op: "eq" | "neq" | "exists" | "not_exists" | "prefix" | "contains" | "in" | "gt" | "gte" | "lt" | "lte";
+  value?: unknown;
+}
+
+export interface EndpointFilterRules {
+  match_mode?: "all" | "any";
+  event_types?: string[];
+  conditions?: EndpointFilterCondition[];
+}
+
 export interface Endpoint {
   id: string;
   slug: string;
@@ -111,9 +126,25 @@ export interface Endpoint {
   fanout_target_count?: number;
   is_active: boolean;
   hmac_enabled: boolean;
-  ingress_provider?: "generic" | "stripe" | "github" | "shopify" | "slack" | "standard_webhooks" | "linear";
+  ingress_provider?:
+    | "generic"
+    | "stripe"
+    | "github"
+    | "shopify"
+    | "slack"
+    | "standard_webhooks"
+    | "linear"
+    | "discord"
+    | "paddle"
+    | "twitch"
+    | "gitlab"
+    | "sentry";
   ingress_timestamp_tolerance_sec?: number | null;
+  ingress_dedupe_window_sec?: number | null;
+  delivery_filter_rules?: EndpointFilterRules | null;
+  delivery_timeout_ms?: number | null;
   outbound_signing_enabled?: boolean;
+  outbound_custom_header_keys?: string[];
   ingress_signature_header: string | null;
   ingress_hmac_previous_active?: boolean;
   ingress_hmac_secret_previous_expires_at?: string | null;
@@ -138,6 +169,7 @@ export interface DashboardSummary {
   deliveries_total: number;
   deliveries_success: number;
   deliveries_failed: number;
+  deliveries_filtered?: number;
   deliveries_retrying: number;
   success_rate_percent: number;
   latency_p95_ms: number | null;

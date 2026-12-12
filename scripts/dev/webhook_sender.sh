@@ -8,7 +8,7 @@ Usage:
 
 Options:
   --slug <value>                Endpoint slug for POST /i/{slug} (required)
-  --provider <value>            generic|stripe|github|shopify|slack|standard_webhooks|linear|agent (default: generic)
+  --provider <value>            generic|stripe|github|shopify|slack|standard_webhooks|linear|discord|paddle|twitch|gitlab|sentry|agent (default: generic)
   --ingress-url <value>         Ingress base URL (default: http://localhost:8080)
   --secret <value>              HMAC secret used to generate signature headers
   --signature-header <value>    Override signature header name
@@ -27,6 +27,11 @@ Notes:
       slack            : X-Slack-Signature: v0=<hex> + X-Slack-Request-Timestamp
       standard_webhooks: webhook-id + webhook-timestamp + webhook-signature: v1,<base64>
       linear           : Linear-Signature: <hex>
+      paddle           : Paddle-Signature: ts=<ts>;h1=<hex>
+      twitch           : Twitch-Eventsub-Message-Signature: sha256=<hex> + ID & RFC3339 timestamp
+      gitlab           : X-Gitlab-Token: <token>
+      sentry           : Sentry-Hook-Signature: <hex>
+      discord          : Use 'hookguard trigger --provider discord' for Ed25519 signing
       agent            : X-HookGuard-Signature-256: sha256=<hex> + X-Agent-Event / X-Agent-Run-Id
       generic          : X-HookGuard-Signature-256: sha256=<hex>
 USAGE
@@ -126,7 +131,7 @@ if [[ -z "$slug" ]]; then
 fi
 
 case "$provider" in
-  generic|stripe|github|shopify|slack|standard_webhooks|linear|agent)
+  generic|stripe|github|shopify|slack|standard_webhooks|linear|discord|paddle|twitch|gitlab|sentry|agent)
     ;;
   *)
     echo "Invalid provider: $provider" >&2
@@ -170,6 +175,21 @@ if [[ -z "$event_type" ]]; then
     linear)
       event_type="Issue.create"
       ;;
+    discord)
+      event_type="APPLICATION_COMMAND"
+      ;;
+    paddle)
+      event_type="transaction.completed"
+      ;;
+    twitch)
+      event_type="channel.follow"
+      ;;
+    gitlab)
+      event_type="Pipeline Hook"
+      ;;
+    sentry)
+      event_type="issue"
+      ;;
     agent)
       event_type="agent.workflow.completed"
       ;;
@@ -202,6 +222,21 @@ else
       ;;
     linear)
       template_path="${repo_root}/config/playground/templates/linear.issue_create.json"
+      ;;
+    discord)
+      template_path="${repo_root}/config/playground/templates/discord.interaction.json"
+      ;;
+    paddle)
+      template_path="${repo_root}/config/playground/templates/paddle.transaction_completed.json"
+      ;;
+    twitch)
+      template_path="${repo_root}/config/playground/templates/twitch.channel_follow.json"
+      ;;
+    gitlab)
+      template_path="${repo_root}/config/playground/templates/gitlab.pipeline.json"
+      ;;
+    sentry)
+      template_path="${repo_root}/config/playground/templates/sentry.issue.json"
       ;;
     agent)
       template_path="${repo_root}/config/playground/templates/agent.workflow.completed.json"
@@ -277,6 +312,44 @@ if [[ -n "$secret" ]]; then
       extra_headers+=(
         "Linear-Event: Issue"
         "Linear-Delivery: ${event_id}"
+      )
+      ;;
+    paddle)
+      paddle_base="${unix_ts}:${payload}"
+      signature_value="ts=${unix_ts};h1=$(hmac_hex "$secret" "$paddle_base")"
+      [[ -z "$signature_header" ]] && signature_header="Paddle-Signature"
+      ;;
+    twitch)
+      tw_msg_id="tw_${event_id}"
+      tw_base="${tw_msg_id}${iso_ts}${payload}"
+      signature_value="sha256=$(hmac_hex "$secret" "$tw_base")"
+      [[ -z "$signature_header" ]] && signature_header="Twitch-Eventsub-Message-Signature"
+      extra_headers+=(
+        "Twitch-Eventsub-Message-Id: ${tw_msg_id}"
+        "Twitch-Eventsub-Message-Timestamp: ${iso_ts}"
+        "Twitch-Eventsub-Subscription-Type: ${event_type}"
+      )
+      ;;
+    gitlab)
+      signature_value="${secret}"
+      [[ -z "$signature_header" ]] && signature_header="X-Gitlab-Token"
+      extra_headers+=(
+        "X-Gitlab-Event: ${event_type}"
+        "X-Gitlab-Event-UUID: gl-${event_id}"
+      )
+      ;;
+    sentry)
+      signature_value="$(hmac_hex "$secret" "$payload")"
+      [[ -z "$signature_header" ]] && signature_header="Sentry-Hook-Signature"
+      extra_headers+=(
+        "Sentry-Hook-Resource: ${event_type}"
+        "Request-ID: req_${event_id}"
+      )
+      ;;
+    discord)
+      extra_headers+=(
+        "X-Signature-Timestamp: ${unix_ts}"
+        "X-HookGuard-Event: ${event_type}"
       )
       ;;
     agent)

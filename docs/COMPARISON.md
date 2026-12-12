@@ -10,14 +10,18 @@ Most open-source webhook servers focus on **outbound** customer webhooks (sendin
 | **Primary Direction** | **Inbound Gateway** | Outbound SaaS | Inbound & Outbound | Outbound / Event Sinks | Local dev tunnel |
 | **Runtime Language** | **Go + Next.js** | Rust | Go | Go | Go / Node |
 | **Durable Postgres Write Before `202`** | Yes | Yes | Optional | Queue-backed | No |
-| **Edge Provider Verification (Stripe/GitHub/Shopify/Slack/Linear/Std Webhooks)** | **Yes (7 built-in)** | Outbound only | Yes | Outbound only | No |
+| **Edge Provider Verification (Stripe/GitHub/Shopify/Slack/Linear/Discord Ed25519/Paddle/Twitch/GitLab/Sentry/Std Webhooks)** | **Yes (12 built-in)** | Outbound only | Yes | Outbound only | No |
+| **Edge Idempotency & Deduplication Window** | **Yes (durable Postgres)** | Outbound | Enterprise | Outbound | No |
+| **Declarative Event Filtering & Encrypted Outbound Headers** | **Yes (`FILTERED` audit)** | Event types | Yes | Routing rules | No |
 | **Unified Outbound Standard Webhooks Signing** | **Yes (`v1` + `whsec_`)** | Yes | Yes | Yes | No |
 | **At-Rest AES-256-GCM Payload Encryption** | **Yes** | Enterprise | Enterprise | No | No |
 | **SSRF / DNS-Rebinding Protection** | **Yes** | Yes | Yes | Yes | N/A |
-| **Per-Endpoint Circuit Breaker & Fanout** | **Yes** | Retries | Yes | Yes | No |
-| **Zero-Dependency Local Dev Mode (`hookguard dev`)** | **Yes (single binary + UI)** | CLI | CLI | No | Yes (tunnel) |
+| **Per-Endpoint Circuit Breaker, Timeout & Fanout** | **Yes** | Retries | Yes | Yes | No |
+| **Proactive Slack/Discord/PagerDuty Ops Alerts** | **Yes (cooldown + SSRF-safe)** | Cloud | Enterprise | No | No |
+| **Declarative GitOps Config Sync (`export` / `apply`)** | **Yes (`--dry-run` + env expansion)** | Terraform | CLI | Terraform | No |
+| **Zero-Dependency Local Dev Mode (`hookguard dev`)** | **Yes (multi-route + Edit & Replay UI)** | CLI | CLI | No | Yes (tunnel) |
 | **Zero-Key Heuristic + Multi-LLM DLQ Triage** | **Yes (local + any LLM)** | No | No | No | No |
-| **Native MCP Server for AI Coding Agents** | **Yes (12 guarded tools)** | No | No | No | No |
+| **Native MCP Server for AI Coding Agents** | **Yes (15 guarded tools)** | No | No | No | No |
 | **SDKs** | **TS, Go, Python** | 10+ languages | Go, JS, Python, Ruby | Go, JS, Python | CLI |
 
 ## When to Pick HookGuard

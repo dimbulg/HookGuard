@@ -28,6 +28,7 @@ type Config struct {
 	IngressPort    int
 	UIPort         int
 	ForwardURLs    []string
+	Routes         map[string][]string
 	Provider       string
 	IngressSecret  string
 	OutboundSecret string
@@ -35,6 +36,12 @@ type Config struct {
 	MaxRetries     int
 	StorePath      string
 	Output         io.Writer
+}
+
+type ReplayOptions struct {
+	Payload   *string             `json:"payload,omitempty"`
+	Headers   map[string][]string `json:"headers,omitempty"`
+	TargetURL string              `json:"target_url,omitempty"`
 }
 
 type Attempt struct {
@@ -109,6 +116,7 @@ func (s *Server) UIHandler() http.Handler {
 			"ingress_port":    s.cfg.IngressPort,
 			"ui_port":         s.cfg.UIPort,
 			"forward_urls":    s.cfg.ForwardURLs,
+			"routes":          s.cfg.Routes,
 			"provider":        s.cfg.Provider,
 			"outbound_signed": strings.TrimSpace(s.cfg.OutboundSecret) != "",
 		})
@@ -132,7 +140,17 @@ func (s *Server) UIHandler() http.Handler {
 		}
 		trimmed := strings.TrimPrefix(r.URL.Path, "/api/events/")
 		eventID := strings.TrimSuffix(trimmed, "/replay")
-		attempts, found := s.ReplayEvent(r.Context(), eventID)
+		var opts ReplayOptions
+		if r.Body != nil {
+			bodyBytes, _ := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+			if len(bytes.TrimSpace(bodyBytes)) > 0 {
+				if err := json.Unmarshal(bodyBytes, &opts); err != nil {
+					http.Error(w, "invalid replay options JSON", http.StatusBadRequest)
+					return
+				}
+			}
+		}
+		attempts, found := s.ReplayEventWithOptions(r.Context(), eventID, opts)
 		if !found {
 			http.Error(w, "event not found", http.StatusNotFound)
 			return
@@ -258,8 +276,9 @@ func (s *Server) handleIngress(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(s.cfg.Output, "  %s  %-4s %-24s  %s  %dB  id=%s\n",
 		now.Format("15:04:05"), r.Method, ev.Path, sigTag, len(body), ev.ID[:8])
 
-	if len(s.cfg.ForwardURLs) > 0 {
-		go s.deliverWithRetries(context.Background(), ev, false)
+	targets := s.targetsForPath(ev.Path)
+	if len(targets) > 0 {
+		go s.deliverWithRetries(context.Background(), ev, targets, false)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -293,7 +312,28 @@ func (s *Server) persistEvent(ev *CapturedEvent) {
 	_ = json.NewEncoder(f).Encode(ev)
 }
 
+func (s *Server) targetsForPath(requestURI string) []string {
+	if len(s.cfg.Routes) > 0 {
+		cleanPath := requestURI
+		if idx := strings.IndexByte(cleanPath, '?'); idx >= 0 {
+			cleanPath = cleanPath[:idx]
+		}
+		trimmed := strings.TrimPrefix(cleanPath, "/i/")
+		if trimmed != cleanPath && trimmed != "" {
+			slug := strings.SplitN(trimmed, "/", 2)[0]
+			if matched, ok := s.cfg.Routes[slug]; ok && len(matched) > 0 {
+				return matched
+			}
+		}
+	}
+	return s.cfg.ForwardURLs
+}
+
 func (s *Server) ReplayEvent(ctx context.Context, eventID string) ([]Attempt, bool) {
+	return s.ReplayEventWithOptions(ctx, eventID, ReplayOptions{})
+}
+
+func (s *Server) ReplayEventWithOptions(ctx context.Context, eventID string, opts ReplayOptions) ([]Attempt, bool) {
 	s.mu.RLock()
 	var target *CapturedEvent
 	for _, ev := range s.events {
@@ -306,16 +346,33 @@ func (s *Server) ReplayEvent(ctx context.Context, eventID string) ([]Attempt, bo
 	if target == nil {
 		return nil, false
 	}
-	attempts := s.deliverOnceAll(ctx, target, true)
-	return attempts, true
+	overrideEv := *target
+	if opts.Payload != nil {
+		overrideEv.Payload = *opts.Payload
+		overrideEv.PayloadBytes = len(*opts.Payload)
+	}
+	if len(opts.Headers) > 0 {
+		overrideEv.Headers = opts.Headers
+	}
+	targets := s.targetsForPath(target.Path)
+	if strings.TrimSpace(opts.TargetURL) != "" {
+		targets = []string{strings.TrimSpace(opts.TargetURL)}
+	}
+	results := make([]Attempt, 0, len(targets))
+	for _, targetURL := range targets {
+		res := s.forwardOne(ctx, &overrideEv, targetURL, true)
+		s.appendAttempt(target, res)
+		results = append(results, res)
+	}
+	return results, true
 }
 
-func (s *Server) deliverWithRetries(ctx context.Context, ev *CapturedEvent, isReplay bool) {
+func (s *Server) deliverWithRetries(ctx context.Context, ev *CapturedEvent, targets []string, isReplay bool) {
 	maxAttempts := 1 + s.cfg.MaxRetries
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
-	for _, targetURL := range s.cfg.ForwardURLs {
+	for _, targetURL := range targets {
 		for attempt := 0; attempt < maxAttempts; attempt++ {
 			res := s.forwardOne(ctx, ev, targetURL, isReplay)
 			s.appendAttempt(ev, res)
@@ -333,16 +390,6 @@ func (s *Server) deliverWithRetries(ctx context.Context, ev *CapturedEvent, isRe
 			}
 		}
 	}
-}
-
-func (s *Server) deliverOnceAll(ctx context.Context, ev *CapturedEvent, isReplay bool) []Attempt {
-	results := make([]Attempt, 0, len(s.cfg.ForwardURLs))
-	for _, targetURL := range s.cfg.ForwardURLs {
-		res := s.forwardOne(ctx, ev, targetURL, isReplay)
-		s.appendAttempt(ev, res)
-		results = append(results, res)
-	}
-	return results
 }
 
 func (s *Server) appendAttempt(ev *CapturedEvent, res Attempt) {

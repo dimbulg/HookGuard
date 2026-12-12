@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The MIT-licensed, self-hosted inbound webhook gateway &amp; delivery control plane.</strong><br />
-  Verify Stripe, GitHub, Shopify, Slack, Linear &amp; Standard Webhooks at the edge — persist durably in PostgreSQL — deliver reliably with retries, circuit breakers, fanout, DLQ triage, a zero-dependency local CLI, and a universal MCP server.
+  Verify 12 providers (Stripe, GitHub, Shopify, Slack, Linear, Discord Ed25519, Paddle, Twitch, GitLab, Sentry &amp; Standard Webhooks) at the edge — deduplicate &amp; persist durably in PostgreSQL — filter, sign &amp; deliver reliably with retries, circuit breakers, Slack/Discord/PagerDuty alerts, GitOps config sync, a 5s local dev CLI, and a 15-tool MCP server.
 </p>
 
 <p align="center">
@@ -15,8 +15,8 @@
   <img src="https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.24+" />
   <img src="https://img.shields.io/badge/Next.js-15-000000?logo=next.js&logoColor=white" alt="Next.js 15" />
   <a href="openapi/hookguard.v1.yaml"><img src="https://img.shields.io/badge/OpenAPI-3.1.0-6BA539?logo=openapiinitiative&logoColor=white" alt="OpenAPI 3.1.0" /></a>
-  <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/Standard%20Webhooks-v1.0-10B981" alt="Standard Webhooks v1.0" /></a>
-  <a href="mcp/README.md"><img src="https://img.shields.io/badge/MCP-12%20Guarded%20Tools-6366F1" alt="Universal MCP Server" /></a>
+  <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/Providers-12%20(HMAC%20%2B%20Ed25519)-10B981" alt="12 Built-in Providers" /></a>
+  <a href="mcp/README.md"><img src="https://img.shields.io/badge/MCP-15%20Guarded%20Tools-6366F1" alt="Universal MCP Server" /></a>
 </p>
 
 ---
@@ -25,21 +25,23 @@
 
 Most open-source webhook tools focus on **outbound** customer notifications (Svix, Outpost) or ship under source-available licenses (Convoy ELv2, Hook0 SSPL). **HookGuard** is built for teams that **receive** mission-critical webhooks from third-party providers and AI workflows and refuse to lose a single event during deploys, traffic spikes, or downstream outages.
 
-- **Never lose a webhook:** Durable PostgreSQL write (with AES-256-GCM at-rest encryption) completes *before* publishing to Redis Streams and returning `202 Accepted`.
-- **Verify 7 providers once at the edge:** Spec-compliant signature + replay-window verification for **Stripe, GitHub, Shopify, Slack, Standard Webhooks (Svix/Resend/Clerk/OpenAI), Linear, and Generic HMAC** — with zero-downtime secret rotation.
-- **Verify ONE format internally:** Optional outbound **Standard Webhooks v1.0** signing (`webhook-id`, `webhook-timestamp`, `webhook-signature`) lets every internal service validate one standard header set.
-- **Try in 5 seconds, zero Docker required:** Single-binary `hookguard dev` runs a local webhook gateway, signature verifier, auto-retrying forwarder, and embedded live web inspector (`http://localhost:4040`).
-- **Built for SREs & AI Coding Agents:** Instant zero-key heuristic SRE triage + optional redacted LLM triage (xAI Grok, OpenAI, OpenRouter, Ollama) and a 12-tool **MCP server** for Claude Code, Cursor, OpenAI Codex, and Grok Build.
+- **Never lose (or double-process) a webhook:** Durable PostgreSQL write (AES-256-GCM at-rest encryption) + optional **edge idempotency deduplication** (`ingress_dedupe_window_sec`) completes *before* publishing to Redis Streams and returning `202 Accepted`.
+- **Verify 12 providers once at the edge:** Spec-compliant signature + replay-window verification for **Stripe, GitHub, Shopify, Slack, Standard Webhooks (Svix/Resend/Clerk/OpenAI), Linear, Discord (asymmetric Ed25519), Paddle, Twitch EventSub, GitLab, Sentry, and Generic HMAC** — with zero-downtime key rotation.
+- **Content-based filtering & encrypted headers:** Declarative `event_types` wildcards and JSON dot-path rules mark non-matching traffic `FILTERED` without DLQ noise; inject AES-256-GCM encrypted custom headers and per-endpoint HTTP timeouts.
+- **Verify ONE format internally + proactive ops alerts:** Optional outbound **Standard Webhooks v1.0** signing (`webhook-id`, `webhook-timestamp`, `webhook-signature`) and SSRF-safe, cooldown-deduplicated **Slack / Discord / PagerDuty** alerts on DLQ & circuit-breaker opens.
+- **GitOps & 5-second local dev CLI:** Single-binary `hookguard dev` (multi-service `--route` + live **Edit & Replay** inspector on `:4040`), plus `hookguard export` / `hookguard apply --dry-run` config-as-code.
+- **Built for SREs & AI Coding Agents:** Instant zero-key heuristic SRE triage + optional redacted LLM triage (xAI Grok, OpenAI, OpenRouter, Ollama) and a **15-tool MCP server** for Claude Code, Cursor, OpenAI Codex, and Grok Build.
 
 | Capability | **HookGuard** | **Svix** | **Convoy** | **Hookdeck Outpost** |
 | --- | :---: | :---: | :---: | :---: |
 | **OSI Open Source License** | **MIT** | MIT | ELv2 (source-available) | Apache 2.0 |
 | **Primary Focus** | **Inbound Gateway** | Outbound SaaS | Inbound & Outbound | Outbound / Event Sinks |
-| **7-Provider Edge Signature Verification** | **Yes** | Outbound only | Yes | Outbound only |
-| **Unified Outbound Standard Webhooks Signing** | **Yes** | Yes | Yes | Yes |
-| **AES-256-GCM At-Rest Payload Encryption** | **Yes** | Enterprise | Enterprise | No |
-| **Zero-Dependency Local Dev Inspector (`hookguard dev`)** | **Yes** | CLI | CLI | No |
-| **Zero-Key SRE + Multi-LLM DLQ Triage & MCP Server** | **Yes** | No | No | No |
+| **12-Provider Edge Verification (HMAC + Ed25519)** | **Yes (12 built-in)** | Outbound only | Yes | Outbound only |
+| **Edge Idempotency Deduplication & Event Filtering** | **Yes** | Outbound | Enterprise | Routing rules |
+| **Declarative GitOps (`export` / `apply`) & Ops Alerts** | **Yes** | Terraform | CLI / Enterprise | Terraform |
+| **AES-256-GCM At-Rest Payload & Header Encryption** | **Yes** | Enterprise | Enterprise | No |
+| **Zero-Dependency Local Dev Inspector (`hookguard dev`)** | **Yes (multi-route + Edit & Replay)** | CLI | CLI | No |
+| **Zero-Key SRE + Multi-LLM DLQ Triage & MCP Server** | **Yes (15 tools)** | No | No | No |
 
 See the full architectural breakdown in [How HookGuard Compares](docs/COMPARISON.md).
 
@@ -89,6 +91,10 @@ See the full architectural breakdown in [How HookGuard Compares](docs/COMPARISON
 Install the single-binary Go CLI (`cli/`) and start a local webhook gateway + live web inspector immediately:
 
 ```bash
+# Universal macOS/Linux binary installer (SHA-256 verified, zero Go required)
+curl -fsSL https://raw.githubusercontent.com/dimbulg/HookGuard/main/scripts/install.sh | sh
+
+# Or install via Go 1.24+
 go install github.com/dimbulg/HookGuard/cli/cmd/hookguard@latest
 
 # Start local ingress (:8080), Stripe signature verifier, forwarder, and embedded Web Inspector (:4040)
@@ -97,14 +103,14 @@ hookguard dev \
   --provider stripe \
   --secret whsec_local_dev
 
-# In another terminal, fire a real cryptographically signed Stripe webhook
+# In another terminal, fire a real cryptographically signed Stripe (or Discord Ed25519 / Paddle / Twitch) webhook
 hookguard trigger \
   --url http://localhost:8080/i/payments \
   --provider stripe \
   --secret whsec_local_dev
 ```
 
-Open **`http://localhost:4040`** to inspect live headers/payloads, copy any request as `curl`, or replay deliveries with one click. See [`cli/README.md`](cli/README.md) for all commands.
+Open **`http://localhost:4040`** to search live payloads, copy any request as `curl`, or use **Edit & Replay** to tweak and re-fire events locally. See [`cli/README.md`](cli/README.md) for multi-service `--route` and GitOps `export` / `apply` commands.
 
 ### Path 2: 60-Second Self-Hosted Production Stack (Docker Compose)
 
@@ -142,17 +148,18 @@ HOOKGUARD_API_KEY="$(grep '^HOOKGUARD_API_KEY=' .env | cut -d= -f2-)" \
 
 ```mermaid
 flowchart LR
-  P["Producers<br/>Stripe · GitHub · Shopify · Slack<br/>Std Webhooks · Linear · AI Agents"] -->|"POST /i/{slug}"| I["ingress (Go)<br/>7-Provider Sig Check · Rate Limit<br/>AES-256-GCM Encrypt"]
-  I -->|"1. Durable Write (before 202)"| PG[("PostgreSQL 15+<br/>Daily Payload Partitions<br/>Deliveries &amp; Audit Log")]
+  P["Producers (12 Providers)<br/>Stripe · GitHub · Shopify · Slack · Discord<br/>Paddle · Twitch · GitLab · Sentry · Std Webhooks"] -->|"POST /i/{slug}"| I["ingress (Go)<br/>12-Provider Sig (HMAC+Ed25519)<br/>Edge Dedupe · AES-256-GCM"]
+  I -->|"1. Durable Write (before 202)"| PG[("PostgreSQL 15+<br/>Daily Payload Partitions<br/>Idempotency &amp; Audit Log")]
   I -->|"2. Compact Event Ref"| RS[("Redis Streams<br/>events_queue")]
-  RS --> F["forwarder (Go)<br/>SSRF Guard · Std Webhooks Sign<br/>Fanout · Circuit Breaker"]
+  RS --> F["forwarder (Go)<br/>Event Filter · Custom Headers · Timeout<br/>SSRF Guard · Std Webhooks Sign · CB"]
   F -->|"HTTP + webhook-signature"| T["Your Services<br/>(Primary + Fanout Targets)"]
+  F -->|"DLQ &amp; CB Alerts"| AL["Ops Alerts<br/>Slack · Discord · PagerDuty"]
   F -->|"Exponential Backoff + Jitter"| RZ[("Redis ZSET<br/>deliveries_retry_zset")]
   F -->|"Terminal Failures"| DLQ[("Redis Stream<br/>events_dlq")]
-  M["management (Next.js 15)<br/>Control Plane UI · RBAC API<br/>Playground · SRE/AI Triage"] <--> PG
+  M["management (Next.js 15)<br/>Control Plane · GitOps Sync<br/>Playground Simulator · SRE/AI Triage"] <--> PG
   M <--> RS
   M <--> DLQ
-  MCP["MCP Server + CLI<br/>Claude Code · Cursor · Codex · Grok"] <--> M
+  MCP["15-Tool MCP Server + CLI<br/>Claude Code · Cursor · Codex · Grok"] <--> M
   C["cron (Go)<br/>Partition &amp; Audit Retention"] --> PG
 ```
 
@@ -185,13 +192,13 @@ from hookguard import verify_standard_webhook
 verified = verify_standard_webhook(raw_body, request.headers, os.environ["HOOKGUARD_OUTBOUND_SECRET"])
 ```
 
-See [Provider Verification & Outbound Signing Guide](docs/PROVIDERS.md) for all 7 supported providers and key-rotation grace windows.
+See [Provider Verification, Edge Deduplication & Outbound Signing Guide](docs/PROVIDERS.md) for all 12 supported providers and key-rotation grace windows.
 
 ---
 
 ## Universal MCP Server & AI/Heuristic DLQ Triage
 
-HookGuard ships with a **12-tool Model Context Protocol (MCP) server** ([`mcp/`](mcp/README.md)) so AI coding agents can inspect webhook health, diagnose DLQ failures, pause misbehaving endpoints, and replay single deliveries with mandatory `confirm: true` dry-run safety checks.
+HookGuard ships with a **15-tool Model Context Protocol (MCP) server** ([`mcp/`](mcp/README.md)) so AI coding agents can inspect webhook health, simulate filter rules, export GitOps manifests, diagnose DLQ failures, pause misbehaving endpoints, configure filtering/deduplication, and replay single deliveries with mandatory `confirm: true` dry-run safety checks.
 
 ### Works With Every Major AI Coding Agent
 
@@ -220,12 +227,16 @@ Measured on Apple M2 (`darwin/arm64`, Go 1.26) — reproduce anytime with `go te
 
 | Component | Operation | Latency | Throughput / Core |
 | --- | --- | ---: | ---: |
-| `ingress` | Stripe signature verification (`t=...,v1=...` + replay check) | `724 ns/op` | ~1.38M ops/sec |
-| `ingress` | Standard Webhooks v1 verification (`whsec_` + replay check) | `871 ns/op` | ~1.15M ops/sec |
-| `ingress` | AES-256-GCM encryption (4 KiB JSON payload) | `4,798 ns/op` | **853.7 MB/s** |
-| `ingress` | Local fallback rate limiter (per-slug + per-IP) | `102 ns/op` | ~9.83M ops/sec |
-| `forwarder` | Outbound Standard Webhooks v1 signing | `876 ns/op` | ~1.14M ops/sec |
-| `forwarder` | SSRF host policy check | `153 ns/op` | ~6.53M ops/sec |
+| `ingress` | Stripe signature verification (`t=...,v1=...` + replay check) | `682 ns/op` | ~1.47M ops/sec |
+| `ingress` | Paddle signature verification (`ts=...;h1=...` + replay check) | `688 ns/op` | ~1.45M ops/sec |
+| `ingress` | Standard Webhooks v1 verification (`whsec_` + replay check) | `880 ns/op` | ~1.14M ops/sec |
+| `ingress` | Discord asymmetric Ed25519 verification (`crypto/ed25519`) | `42.3 µs/op` | ~23.6K ops/sec |
+| `ingress` | Edge idempotency key extraction (JSON `evt_*`) | `922 ns/op` | ~1.08M ops/sec |
+| `ingress` | AES-256-GCM encryption (4 KiB JSON payload) | `4,782 ns/op` | **856.6 MB/s** |
+| `ingress` | Local fallback rate limiter (per-slug + per-IP) | `95 ns/op` | ~10.5M ops/sec |
+| `forwarder` | Outbound Standard Webhooks v1 signing | `874 ns/op` | ~1.14M ops/sec |
+| `forwarder` | Declarative event-type + JSON-path filter evaluation | `2,162 ns/op` | ~463K ops/sec |
+| `forwarder` | SSRF host policy check | `159 ns/op` | ~6.31M ops/sec |
 
 See [Hot-Path Benchmarks](docs/BENCHMARKS.md), [Load Testing Guide](docs/LOAD_TESTING.md), and [Sizing Guide](docs/SIZING_GUIDE.md).
 
@@ -235,12 +246,12 @@ See [Hot-Path Benchmarks](docs/BENCHMARKS.md), [Load Testing Guide](docs/LOAD_TE
 
 | Package | Stack | Role |
 | --- | --- | --- |
-| [`ingress/`](ingress) | Go 1.24+ | Edge HTTP receiver, 7-provider signature & replay verification, policy engine, AES-256-GCM encryption, durable PostgreSQL write, Redis Streams publish, recovery worker |
-| [`forwarder/`](forwarder) | Go 1.24+ | Async delivery worker, SSRF guard, Standard Webhooks outbound signing, multi-target fanout, circuit breaker, exponential ZSET retries, DLQ, Prometheus metrics |
+| [`ingress/`](ingress) | Go 1.24+ | Edge HTTP receiver, 12-provider signature & replay verification (HMAC + Ed25519), edge idempotency deduplication, policy engine, AES-256-GCM encryption, durable PostgreSQL write, Redis Streams publish, recovery worker |
+| [`forwarder/`](forwarder) | Go 1.24+ | Async delivery worker, declarative event filter (`FILTERED`), encrypted custom outbound headers, per-endpoint timeout, SSRF guard, Standard Webhooks signing, fanout, circuit breaker, exponential ZSET retries, Slack/Discord/PagerDuty ops alerts, DLQ, Prometheus metrics |
 | [`cron/`](cron) | Go 1.24+ | Daily payload partition retention (`event_payloads_*`) & audit pruning |
-| [`management/`](management) | Next.js 15 / TS | Unified Control Plane UI (Dashboard, Endpoint Explorer, Playground, DLQ Inbox, Audit Trail), RBAC/multi-tenant API, guarded replay, SRE & LLM DLQ triage |
-| [`cli/`](cli/README.md) | Go 1.24+ | Zero-dependency `hookguard` CLI (`dev` local inspector, `trigger`, `verify`, `status`, `endpoints`, `events`, `dlq`) |
-| [`mcp/`](mcp/README.md) | TypeScript | Universal 12-tool stdio MCP server for Claude Code, Cursor, Codex, Claude Desktop, and Grok Build |
+| [`management/`](management) | Next.js 15 / TS | Unified Control Plane UI (Dashboard, Endpoint Explorer, Playground + Live Filter Simulator, DLQ Inbox, Audit Trail), RBAC/multi-tenant API, GitOps `export`/`sync`, guarded replay, SRE & LLM DLQ triage |
+| [`cli/`](cli/README.md) | Go 1.24+ | Zero-dependency `hookguard` CLI (`dev` multi-route + Edit & Replay inspector, `trigger`, `verify`, `export`, `apply`, `status`, `endpoints`, `events`, `dlq`) |
+| [`mcp/`](mcp/README.md) | TypeScript | Universal 15-tool stdio MCP server for Claude Code, Cursor, Codex, Claude Desktop, and Grok Build |
 | [`sdk/typescript/`](sdk/typescript/README.md) | TypeScript | Runtime-agnostic Web Crypto Standard Webhooks verifier & typed client |
 | [`sdk/go/`](sdk/go/README.md) | Go 1.24+ | Zero-dependency Go client & `net/http` `VerifyMiddleware` |
 | [`sdk/python/`](sdk/python/README.md) | Python 3.10+ | Zero-dependency Python client & Standard Webhooks verifier |

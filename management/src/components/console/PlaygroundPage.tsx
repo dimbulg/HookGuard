@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  Filter,
   Loader2,
   Play,
   Shield,
@@ -30,6 +31,16 @@ type QueuedTestResult = {
   status: string;
 };
 
+type SimulationResult = {
+  provider: string;
+  event_type: string | null;
+  idempotency_key: string;
+  dedupe_enabled: boolean;
+  filter_matched: boolean;
+  filter_reason: string | null;
+  delivery_outcome: "DELIVER" | "FILTERED";
+};
+
 export function PlaygroundPage() {
   const auth = useAuthContext();
   const [endpoints, setEndpoints] = useState<Endpoint[]>([]);
@@ -44,6 +55,13 @@ export function PlaygroundPage() {
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<QueuedTestResult | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [simEventTypes, setSimEventTypes] = useState("payment_intent.*, invoice.paid");
+  const [simCondPath, setSimCondPath] = useState("data.object.currency");
+  const [simCondOp, setSimCondOp] = useState("eq");
+  const [simCondVal, setSimCondVal] = useState("usd");
+  const [simulating, setSimulating] = useState(false);
+  const [simResult, setSimResult] = useState<SimulationResult | null>(null);
+  const [simError, setSimError] = useState<string | null>(null);
 
   const canSendTest = auth.permissions.includes("endpoints:write");
 
@@ -158,6 +176,62 @@ export function PlaygroundPage() {
       `  --secret "$ENDPOINT_SIGNING_SECRET"`,
     ].join("\n");
   }, [provider, selectedEndpoint?.slug]);
+
+  const handleSimulateRules = async () => {
+    setSimError(null);
+    setSimResult(null);
+    setSimulating(true);
+    try {
+      const eventTypes = simEventTypes
+        .split(/[\n,;]/g)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const conditions = simCondPath.trim()
+        ? [
+            {
+              path: simCondPath.trim(),
+              op: simCondOp,
+              ...(simCondOp === "exists" || simCondOp === "not_exists"
+                ? {}
+                : {
+                    value:
+                      simCondOp === "gt" || simCondOp === "gte" || simCondOp === "lt" || simCondOp === "lte"
+                        ? Number(simCondVal)
+                        : simCondVal,
+                  }),
+            },
+          ]
+        : [];
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      const csrfToken = readBrowserCookie(CSRF_COOKIE_NAME);
+      if (csrfToken) headers[CSRF_HEADER_NAME] = csrfToken;
+
+      const res = await fetch("/api/playground/simulate", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          provider,
+          headers: activePreset.sampleHeaders,
+          payload: payloadText,
+          dedupe_window_sec: 3600,
+          filter_rules:
+            eventTypes.length > 0 || conditions.length > 0
+              ? { match_mode: "all", event_types: eventTypes, conditions }
+              : null,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSimError(typeof data?.error === "string" ? data.error : `Simulation failed (${res.status})`);
+        return;
+      }
+      setSimResult(data as SimulationResult);
+    } catch (err) {
+      setSimError(err instanceof Error ? err.message : "Simulation failed");
+    } finally {
+      setSimulating(false);
+    }
+  };
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -338,6 +412,95 @@ export function PlaygroundPage() {
                   {activePreset.supportsTimestampTolerance ? "Timestamp checked" : "HMAC digest"}
                 </p>
               </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-white/10 bg-[#0b101b] p-4">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-white">
+                <Filter className="h-4 w-4 text-cyan-300" />
+                Live Filter &amp; Dedupe Simulator
+              </span>
+              <button
+                type="button"
+                disabled={simulating}
+                onClick={handleSimulateRules}
+                className="inline-flex items-center gap-1.5 rounded-md border border-cyan-400/40 bg-cyan-400/15 px-2.5 py-1 text-xs font-medium text-cyan-200 hover:bg-cyan-400/25 disabled:opacity-50"
+              >
+                {simulating ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                Simulate
+              </button>
+            </div>
+            <div className="space-y-2">
+              <input
+                aria-label="Allowed event types"
+                value={simEventTypes}
+                onChange={(e) => setSimEventTypes(e.target.value)}
+                placeholder="Event types: payment_intent.*, push"
+                className="h-8 w-full rounded-lg border border-white/15 bg-[#060911] px-2.5 font-mono text-[11px] text-white placeholder:text-slate-500 outline-none focus:border-cyan-400/60"
+              />
+              <div className="grid grid-cols-[1fr_76px_1fr] gap-1.5">
+                <input
+                  aria-label="JSON path"
+                  value={simCondPath}
+                  onChange={(e) => setSimCondPath(e.target.value)}
+                  placeholder="data.object.currency"
+                  className="h-8 rounded-lg border border-white/15 bg-[#060911] px-2 font-mono text-[11px] text-white"
+                />
+                <select
+                  aria-label="Operator"
+                  value={simCondOp}
+                  onChange={(e) => setSimCondOp(e.target.value)}
+                  className="h-8 rounded-lg border border-white/15 bg-[#060911] px-1.5 font-mono text-[11px] text-slate-200"
+                >
+                  <option value="eq">eq</option>
+                  <option value="neq">neq</option>
+                  <option value="gte">gte</option>
+                  <option value="gt">gt</option>
+                  <option value="lte">lte</option>
+                  <option value="lt">lt</option>
+                  <option value="contains">contains</option>
+                  <option value="prefix">prefix</option>
+                  <option value="exists">exists</option>
+                </select>
+                <input
+                  aria-label="Expected value"
+                  value={simCondVal}
+                  onChange={(e) => setSimCondVal(e.target.value)}
+                  placeholder="usd"
+                  className="h-8 rounded-lg border border-white/15 bg-[#060911] px-2 font-mono text-[11px] text-white"
+                />
+              </div>
+              {simError ? (
+                <p className="rounded border border-rose-400/30 bg-rose-500/15 px-2.5 py-1.5 text-[11px] text-rose-200">
+                  {simError}
+                </p>
+              ) : null}
+              {simResult ? (
+                <div className="rounded-lg border border-white/10 bg-[#060911] p-2.5 text-[11px]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400">Outcome</span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono font-semibold ${
+                        simResult.filter_matched
+                          ? "bg-emerald-500/20 text-emerald-200"
+                          : "bg-cyan-500/20 text-cyan-200"
+                      }`}
+                    >
+                      {simResult.delivery_outcome}
+                    </span>
+                  </div>
+                  <p className="mt-1 font-mono text-slate-300">
+                    event_type: <span className="text-white">{simResult.event_type ?? "(none)"}</span>
+                  </p>
+                  <p className="mt-0.5 truncate font-mono text-slate-300">
+                    idempotency_key: <span className="text-acid-green">{simResult.idempotency_key}</span>
+                  </p>
+                  {simResult.filter_reason ? (
+                    <p className="mt-1 text-cyan-200">{simResult.filter_reason}</p>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           </div>
 

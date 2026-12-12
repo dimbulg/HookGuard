@@ -4,7 +4,8 @@ import { randomBytes } from 'crypto';
 import { isIP } from 'net';
 import { validateSSRFSafe } from '@/lib/ssrf';
 import { encryptEndpointSecret } from '@/lib/endpointSecretCrypto';
-import { getProviderPreset, normalizeIngressProvider } from '@/lib/providers';
+import { getProviderPreset, INGRESS_PROVIDERS, normalizeIngressProvider } from '@/lib/providers';
+import { validateFilterRules, validateOutboundCustomHeaders } from '@/lib/filterRules';
 import {
     getRequestEndpointScope,
     getRequestAuthRole,
@@ -30,6 +31,12 @@ const MIN_DELIVERY_CIRCUIT_BREAKER_OPEN_SECONDS = 1;
 const MAX_DELIVERY_CIRCUIT_BREAKER_OPEN_SECONDS = 86_400;
 const MIN_TIMESTAMP_TOLERANCE_SEC = 5;
 const MAX_TIMESTAMP_TOLERANCE_SEC = 86_400;
+const MAX_DEDUPE_WINDOW_SEC = 86_400;
+const MIN_DELIVERY_TIMEOUT_MS = 500;
+const MAX_DELIVERY_TIMEOUT_MS = 30_000;
+const CUSTOM_SLUG_REGEX = /^[a-zA-Z0-9_-]{3,32}$/;
+const ED25519_HEX_REGEX = /^(?:0x)?(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{128})$/;
+const SUPPORTED_PROVIDERS_LIST = INGRESS_PROVIDERS.map((p) => p.id).join(', ');
 const ENDPOINT_CREATE_LIMIT_WINDOW_MS = 60_000;
 const ENDPOINT_CREATE_GLOBAL_PER_MINUTE = Number(process.env.MANAGEMENT_ENDPOINT_CREATE_GLOBAL_PER_MINUTE ?? 120);
 const ENDPOINT_CREATE_ACTOR_PER_MINUTE = Number(process.env.MANAGEMENT_ENDPOINT_CREATE_ACTOR_PER_MINUTE ?? 30);
@@ -202,7 +209,11 @@ SELECT
     ingress_signature_header,
     COALESCE(ingress_provider, 'generic') AS ingress_provider,
     COALESCE(ingress_timestamp_tolerance_sec, 300) AS ingress_timestamp_tolerance_sec,
+    COALESCE(ingress_dedupe_window_sec, 0) AS ingress_dedupe_window_sec,
+    delivery_filter_rules,
+    delivery_timeout_ms,
     (outbound_signing_secret_encrypted IS NOT NULL) AS outbound_signing_enabled,
+    COALESCE(outbound_custom_header_keys, ARRAY[]::TEXT[]) AS outbound_custom_header_keys,
     COALESCE(ingress_ip_allowlist, ARRAY[]::TEXT[]) AS ingress_ip_allowlist,
     COALESCE(ingress_content_type_allowlist, ARRAY[]::TEXT[]) AS ingress_content_type_allowlist,
     COALESCE(ingress_method_allowlist, ARRAY[]::TEXT[]) AS ingress_method_allowlist,
@@ -418,10 +429,27 @@ export async function POST(request: Request) {
         const parsedProvider = normalizeIngressProvider(body?.ingress_provider);
         if (!parsedProvider) {
             return NextResponse.json(
-                { error: 'Invalid ingress_provider. Supported: generic, stripe, github, shopify, slack, standard_webhooks, linear' },
+                { error: `Invalid ingress_provider. Supported: ${SUPPORTED_PROVIDERS_LIST}` },
                 { status: 400 },
             );
         }
+
+        const requestedSlugRaw = body?.slug;
+        let requestedSlug: string | null = null;
+        if (requestedSlugRaw != null && requestedSlugRaw !== '') {
+            if (typeof requestedSlugRaw !== 'string') {
+                return NextResponse.json({ error: 'slug must be a string' }, { status: 400 });
+            }
+            const trimmedSlug = requestedSlugRaw.trim();
+            if (!CUSTOM_SLUG_REGEX.test(trimmedSlug)) {
+                return NextResponse.json(
+                    { error: 'slug must be 3-32 characters matching [a-zA-Z0-9_-]' },
+                    { status: 400 },
+                );
+            }
+            requestedSlug = trimmedSlug;
+        }
+
         const timestampToleranceParsed = parseOptionalPositiveInt(
             body?.ingress_timestamp_tolerance_sec,
             'ingress_timestamp_tolerance_sec',
@@ -433,6 +461,36 @@ export async function POST(request: Request) {
         }
         const ingressTimestampToleranceSec = timestampToleranceParsed.value ?? 300;
 
+        const dedupeWindowParsed = parseOptionalNonNegativeInt(
+            body?.ingress_dedupe_window_sec,
+            'ingress_dedupe_window_sec',
+            MAX_DEDUPE_WINDOW_SEC,
+        );
+        if (dedupeWindowParsed.error) {
+            return NextResponse.json({ error: dedupeWindowParsed.error }, { status: 400 });
+        }
+        const ingressDedupeWindowSec = dedupeWindowParsed.value ?? 0;
+
+        const filterRulesParsed = validateFilterRules(body?.delivery_filter_rules);
+        if (filterRulesParsed.error) {
+            return NextResponse.json({ error: filterRulesParsed.error }, { status: 400 });
+        }
+
+        const deliveryTimeoutParsed = parseOptionalPositiveInt(
+            body?.delivery_timeout_ms,
+            'delivery_timeout_ms',
+            MIN_DELIVERY_TIMEOUT_MS,
+            MAX_DELIVERY_TIMEOUT_MS,
+        );
+        if (deliveryTimeoutParsed.error) {
+            return NextResponse.json({ error: deliveryTimeoutParsed.error }, { status: 400 });
+        }
+
+        const customHeadersParsed = validateOutboundCustomHeaders(body?.outbound_custom_headers);
+        if (customHeadersParsed.error) {
+            return NextResponse.json({ error: customHeadersParsed.error }, { status: 400 });
+        }
+
         const hmacSecretRaw = body?.ingress_hmac_secret;
         if (hmacSecretRaw != null && typeof hmacSecretRaw !== 'string') {
             return NextResponse.json({ error: 'ingress_hmac_secret must be a string' }, { status: 400 });
@@ -441,6 +499,12 @@ export async function POST(request: Request) {
         if (hmacSecret.length > MAX_SECRET_BYTES) {
             return NextResponse.json(
                 { error: `ingress_hmac_secret is too long (max ${MAX_SECRET_BYTES} characters)` },
+                { status: 400 },
+            );
+        }
+        if (parsedProvider === 'discord' && hmacSecret && !ED25519_HEX_REGEX.test(hmacSecret)) {
+            return NextResponse.json(
+                { error: 'Discord provider requires a 64-character hex Ed25519 public key (or 128-char hex keypair)' },
                 { status: 400 },
             );
         }
@@ -508,6 +572,24 @@ export async function POST(request: Request) {
                 console.error('Failed to encrypt outbound_signing_secret:', error);
                 return NextResponse.json(
                     { error: 'Server misconfigured: HOOKGUARD_ENCRYPTION_KEY is required for outbound_signing_secret' },
+                    { status: 500 },
+                );
+            }
+        }
+
+        let outboundCustomHeadersEncrypted: Buffer | null = null;
+        let outboundCustomHeadersNonce: Buffer | null = null;
+        let outboundCustomHeadersVersion: string | null = null;
+        if (customHeadersParsed.headers) {
+            try {
+                const encrypted = encryptEndpointSecret(JSON.stringify(customHeadersParsed.headers));
+                outboundCustomHeadersEncrypted = encrypted.ciphertext;
+                outboundCustomHeadersNonce = encrypted.nonce;
+                outboundCustomHeadersVersion = encrypted.version;
+            } catch (error) {
+                console.error('Failed to encrypt outbound_custom_headers:', error);
+                return NextResponse.json(
+                    { error: 'Server misconfigured: HOOKGUARD_ENCRYPTION_KEY is required for outbound_custom_headers' },
                     { status: 500 },
                 );
             }
@@ -612,9 +694,11 @@ export async function POST(request: Request) {
 
         const actualUserId = organizationID;
 
-        // Retry up to 3 times on slug collision (unique constraint violation)
-        for (let attempt = 0; attempt < 3; attempt++) {
-            const slug = randomBytes(6).toString('base64url').substring(0, 8);
+        // Retry up to 3 times on random slug collision (unique constraint violation);
+        // fail immediately with 409 if an explicitly requested custom slug already exists.
+        const maxSlugAttempts = requestedSlug ? 1 : 3;
+        for (let attempt = 0; attempt < maxSlugAttempts; attempt++) {
+            const slug = requestedSlug ?? randomBytes(6).toString('base64url').substring(0, 8);
             const client = await pool.connect();
             try {
                 await client.query('BEGIN');
@@ -632,9 +716,16 @@ export async function POST(request: Request) {
                         ingress_signature_header,
                         ingress_provider,
                         ingress_timestamp_tolerance_sec,
+                        ingress_dedupe_window_sec,
+                        delivery_filter_rules,
+                        delivery_timeout_ms,
                         outbound_signing_secret_encrypted,
                         outbound_signing_secret_nonce,
                         outbound_signing_secret_encryption_version,
+                        outbound_custom_headers_encrypted,
+                        outbound_custom_headers_nonce,
+                        outbound_custom_headers_encryption_version,
+                        outbound_custom_header_keys,
                         ingress_ip_allowlist,
                         ingress_content_type_allowlist,
                         ingress_method_allowlist,
@@ -643,7 +734,7 @@ export async function POST(request: Request) {
                         delivery_circuit_breaker_threshold,
                         delivery_circuit_breaker_open_seconds
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
                     RETURNING
                         id,
                         slug,
@@ -653,7 +744,11 @@ export async function POST(request: Request) {
                         ingress_signature_header,
                         COALESCE(ingress_provider, 'generic') AS ingress_provider,
                         COALESCE(ingress_timestamp_tolerance_sec, 300) AS ingress_timestamp_tolerance_sec,
+                        COALESCE(ingress_dedupe_window_sec, 0) AS ingress_dedupe_window_sec,
+                        delivery_filter_rules,
+                        delivery_timeout_ms,
                         (outbound_signing_secret_encrypted IS NOT NULL) AS outbound_signing_enabled,
+                        COALESCE(outbound_custom_header_keys, ARRAY[]::TEXT[]) AS outbound_custom_header_keys,
                         COALESCE(ingress_ip_allowlist, ARRAY[]::TEXT[]) AS ingress_ip_allowlist,
                         COALESCE(ingress_content_type_allowlist, ARRAY[]::TEXT[]) AS ingress_content_type_allowlist,
                         COALESCE(ingress_method_allowlist, ARRAY[]::TEXT[]) AS ingress_method_allowlist,
@@ -682,9 +777,16 @@ export async function POST(request: Request) {
                         signatureHeader,
                         parsedProvider,
                         ingressTimestampToleranceSec,
+                        ingressDedupeWindowSec,
+                        filterRulesParsed.value ? JSON.stringify(filterRulesParsed.value) : null,
+                        deliveryTimeoutParsed.value,
                         outboundSecretEncrypted,
                         outboundSecretNonce,
                         outboundSecretVersion,
+                        outboundCustomHeadersEncrypted,
+                        outboundCustomHeadersNonce,
+                        outboundCustomHeadersVersion,
+                        customHeadersParsed.keys,
                         ingressIPAllowlist,
                         ingressContentTypeAllowlist,
                         ingressMethodAllowlist,
@@ -764,8 +866,16 @@ export async function POST(request: Request) {
                 }
                 // 23505 = unique_violation (slug collision)
                 const pgErr = err as { code?: string };
-                if (pgErr?.code === '23505' && attempt < 2) {
-                    continue;
+                if (pgErr?.code === '23505') {
+                    if (requestedSlug) {
+                        return NextResponse.json(
+                            { error: `Endpoint slug "${requestedSlug}" already exists` },
+                            { status: 409 },
+                        );
+                    }
+                    if (attempt < maxSlugAttempts - 1) {
+                        continue;
+                    }
                 }
                 throw err;
             } finally {

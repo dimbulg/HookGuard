@@ -41,7 +41,7 @@ type EventsResponse = {
   next_cursor: EventsCursor | null;
 };
 
-type EventStatusFilter = "all" | "failed" | "pending" | "successful" | "manual";
+type EventStatusFilter = "all" | "failed" | "pending" | "successful" | "manual" | "filtered";
 
 const EVENTS_PAGE_LIMIT = 25;
 const PREVIEW_MAX_BYTES = 32 * 1024;
@@ -54,6 +54,7 @@ const STATUS_FILTER_OPTIONS: Array<{ value: EventStatusFilter; label: string }> 
   { value: "failed", label: "Failed" },
   { value: "pending", label: "Pending" },
   { value: "successful", label: "Successful" },
+  { value: "filtered", label: "Filtered" },
   { value: "manual", label: "Manual replay" },
 ];
 
@@ -100,6 +101,9 @@ function statusClass(status: string | null | undefined): string {
   }
   if (normalized === "FAILED") {
     return "border-rose-300/30 bg-rose-300/10 text-rose-200";
+  }
+  if (normalized === "FILTERED") {
+    return "border-cyan-300/30 bg-cyan-300/10 text-cyan-200";
   }
   return "border-amber-300/30 bg-amber-300/10 text-amber-100";
 }
@@ -942,6 +946,12 @@ export function EndpointExplorerPage({ endpointId }: { endpointId: string }) {
                     <p className="text-slate-400">Payload retained</p>
                     <p>{eventDetails.payload_retained ? "yes" : "no"}</p>
                   </div>
+                  {eventDetails.idempotency_key ? (
+                    <div className="rounded border border-cyan-400/20 bg-cyan-500/10 p-2 sm:col-span-2">
+                      <p className="text-cyan-200/80">Idempotency key</p>
+                      <p className="truncate font-mono text-cyan-100">{eventDetails.idempotency_key}</p>
+                    </div>
+                  ) : null}
                 </div>
 
                 <div className="rounded border border-white/10 bg-slate-950/40 p-3">
@@ -1008,6 +1018,28 @@ export function EndpointExplorerPage({ endpointId }: { endpointId: string }) {
                   <div className="grid gap-2 text-xs text-slate-300 sm:grid-cols-2">
                     <p>Provider: {getProviderPreset(endpoint?.ingress_provider).label}</p>
                     <p>Outbound signing: {endpoint?.outbound_signing_enabled ? "Standard Webhooks v1" : "unsigned"}</p>
+                    <p>
+                      Edge dedupe:{" "}
+                      {(endpoint?.ingress_dedupe_window_sec ?? 0) > 0
+                        ? `${endpoint?.ingress_dedupe_window_sec}s window`
+                        : "disabled"}
+                    </p>
+                    <p>
+                      Delivery timeout:{" "}
+                      {endpoint?.delivery_timeout_ms ? `${endpoint.delivery_timeout_ms}ms` : "default"}
+                    </p>
+                    <p>
+                      Filter rules:{" "}
+                      {endpoint?.delivery_filter_rules
+                        ? `${endpoint.delivery_filter_rules.event_types?.length ?? 0} types · ${endpoint.delivery_filter_rules.conditions?.length ?? 0} conds`
+                        : "none"}
+                    </p>
+                    <p>
+                      Custom headers:{" "}
+                      {endpoint?.outbound_custom_header_keys?.length
+                        ? endpoint.outbound_custom_header_keys.join(", ")
+                        : "none"}
+                    </p>
                     <p>HMAC: {endpoint?.hmac_enabled ? endpoint.ingress_signature_header ?? "enabled" : "disabled"}</p>
                     <p>
                       HMAC previous:{" "}

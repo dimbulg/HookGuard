@@ -46,3 +46,23 @@ func BenchmarkSSRFHostCheckPublic(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkEvaluateFilterRules(b *testing.B) {
+	rules := &EndpointFilterRules{
+		EventTypes: []string{"payment_intent.*", "invoice.paid"},
+		Conditions: []EndpointFilterCondition{
+			{Path: "data.object.currency", Op: "eq", Value: "usd"},
+			{Path: "data.object.amount", Op: "gte", Value: 1000},
+		},
+	}
+	headers := map[string][]string{"Stripe-Event-Type": {"payment_intent.succeeded"}}
+	payload := []byte(`{"id":"evt_bench","type":"payment_intent.succeeded","data":{"object":{"amount":4900,"currency":"usd","status":"succeeded"}}}`)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if ok, reason := evaluateFilterRules(rules, headers, payload); !ok {
+			b.Fatalf("expected filter match: %s", reason)
+		}
+	}
+}

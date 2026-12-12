@@ -60,14 +60,16 @@ function parseToolJson(result: Awaited<ReturnType<Client['callTool']>>): Record<
   return JSON.parse(first?.text ?? '{}') as Record<string, unknown>;
 }
 
-test('registers all 12 HookGuard MCP tools with expected safety annotations', async () => {
+test('registers all 15 HookGuard MCP tools with expected safety annotations', async () => {
   const harness = await setupHarness(() => jsonRes({}));
   try {
     const listed = await harness.client.listTools();
     const byName = new Map(listed.tools.map((t) => [t.name, t]));
     assert.deepEqual(Array.from(byName.keys()).sort(), [
+      'hookguard_configure_endpoint_rules',
       'hookguard_create_endpoint',
       'hookguard_diagnose_dlq',
+      'hookguard_export_config',
       'hookguard_get_endpoint',
       'hookguard_health',
       'hookguard_inspect_delivery',
@@ -78,6 +80,7 @@ test('registers all 12 HookGuard MCP tools with expected safety annotations', as
       'hookguard_replay_delivery',
       'hookguard_send_test_delivery',
       'hookguard_set_endpoint_active',
+      'hookguard_simulate_filter',
     ]);
 
     for (const roName of [
@@ -89,6 +92,8 @@ test('registers all 12 HookGuard MCP tools with expected safety annotations', as
       'hookguard_inspect_event',
       'hookguard_inspect_delivery',
       'hookguard_diagnose_dlq',
+      'hookguard_export_config',
+      'hookguard_simulate_filter',
     ]) {
       assert.equal(byName.get(roName)?.annotations?.readOnlyHint, true, `${roName} must be readOnlyHint`);
     }
@@ -98,6 +103,7 @@ test('registers all 12 HookGuard MCP tools with expected safety annotations', as
       'hookguard_send_test_delivery',
       'hookguard_create_endpoint',
       'hookguard_set_endpoint_active',
+      'hookguard_configure_endpoint_rules',
     ]) {
       assert.equal(byName.get(mutName)?.annotations?.readOnlyHint, false, `${mutName} must be mutating`);
     }
@@ -287,6 +293,69 @@ test('hookguard_diagnose_dlq returns structured Grok triage and surfaces disable
     const parsed = parseToolJson(okRes);
     assert.equal(parsed.provider, 'xai');
     assert.equal((parsed.diagnosis as { safe_to_replay: boolean }).safe_to_replay, true);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('v0.3.0 GitOps export, filter simulation, and guarded rule configuration tools work', async () => {
+  const harness = await setupHarness((url, init) => {
+    if (url.endsWith('/api/endpoints/export') && (!init?.method || init.method === 'GET')) {
+      return jsonRes({ version: 'hookguard/v1', endpoints: [{ slug: 'billing', ingress_provider: 'stripe' }] });
+    }
+    if (url.endsWith('/api/playground/simulate') && init?.method === 'POST') {
+      return jsonRes({
+        provider: 'stripe',
+        event_type: 'payment_intent.succeeded',
+        idempotency_key: 'evt_sim_9',
+        dedupe_enabled: true,
+        filter_matched: true,
+        filter_reason: null,
+        delivery_outcome: 'DELIVER',
+      });
+    }
+    if (url.endsWith(`/api/endpoints/${ENDPOINT_ID}`) && init?.method === 'PATCH') {
+      return jsonRes({ id: ENDPOINT_ID, slug: 'billing', ingress_dedupe_window_sec: 3600 });
+    }
+    return jsonRes({ error: 'not found' }, 404);
+  });
+
+  try {
+    const exported = parseToolJson(await harness.client.callTool({ name: 'hookguard_export_config', arguments: {} }));
+    assert.equal(exported.version, 'hookguard/v1');
+
+    const sim = parseToolJson(
+      await harness.client.callTool({
+        name: 'hookguard_simulate_filter',
+        arguments: {
+          provider: 'stripe',
+          payload: { id: 'evt_sim_9', type: 'payment_intent.succeeded' },
+          filter_rules: { event_types: ['payment_intent.*'] },
+          dedupe_window_sec: 3600,
+        },
+      }),
+    );
+    assert.equal(sim.delivery_outcome, 'DELIVER');
+
+    // Dry-run must NOT call PATCH
+    const dryRes = parseToolJson(
+      await harness.client.callTool({
+        name: 'hookguard_configure_endpoint_rules',
+        arguments: { endpoint_id: ENDPOINT_ID, ingress_dedupe_window_sec: 3600 },
+      }),
+    );
+    assert.equal(dryRes.dry_run, true);
+    assert.equal(harness.calls.some((c) => c.method === 'PATCH'), false);
+
+    // Confirm=true executes PATCH
+    const applied = parseToolJson(
+      await harness.client.callTool({
+        name: 'hookguard_configure_endpoint_rules',
+        arguments: { endpoint_id: ENDPOINT_ID, ingress_dedupe_window_sec: 3600, confirm: true },
+      }),
+    );
+    assert.equal(applied.dry_run, false);
+    assert.equal(applied.ingress_dedupe_window_sec, 3600);
   } finally {
     await harness.close();
   }

@@ -129,3 +129,25 @@ class HookGuardClient:
             "/api/dashboard/summary",
             query={"window_minutes": window_minutes},
         )
+
+    def export_endpoints(self) -> dict[str, Any]:
+        return self._request("GET", "/api/endpoints/export")
+
+    def sync_endpoints(
+        self,
+        endpoints: list[dict[str, Any]],
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/endpoints/sync",
+            body={
+                "version": "hookguard/v1",
+                "dry_run": dry_run,
+                "endpoints": endpoints,
+            },
+        )
+
+    def simulate_playground(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/playground/simulate", body=payload)

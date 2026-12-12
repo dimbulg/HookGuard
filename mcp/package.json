@@ -1,6 +1,6 @@
 {
   "name": "@hookguard/mcp-server",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Universal Model Context Protocol (MCP) server for HookGuard webhook gateway — works with Claude Code, Cursor, OpenAI Codex, Windsurf, Claude Desktop, and Grok Build",
   "type": "module",
   "license": "MIT",

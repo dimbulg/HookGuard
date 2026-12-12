@@ -10,10 +10,13 @@ import type {
   DlqDiagnosticsStatus,
   DLQListResponse,
   Endpoint,
+  EndpointFilterCondition,
+  EndpointFilterRules,
   ErrorResponse,
   EventDetails,
   EventListResponse,
   EventPayloadPreview,
+  ExportEndpointsManifest,
   HealthProbeResponse,
   HookGuardClientOptions,
   HookGuardRequestOptions,
@@ -25,6 +28,10 @@ import type {
   ReplayBulkRequest,
   ReplayBulkResponse,
   RotateEndpointHMACSecretRequest,
+  SimulatePlaygroundRequest,
+  SimulatePlaygroundResponse,
+  SyncEndpointsRequest,
+  SyncEndpointsResponse,
   TestDeliveryRequest,
   UpdateEndpointRequest,
 } from './types.js';
@@ -64,6 +71,8 @@ export type {
   DLQItem,
   DLQListResponse,
   Endpoint,
+  EndpointFilterCondition,
+  EndpointFilterRules,
   ErrorResponse,
   EventCursor,
   EventDetails,
@@ -71,6 +80,7 @@ export type {
   EventListResponse,
   EventPayloadPreview,
   EventPayloadPreviewState,
+  ExportEndpointsManifest,
   HealthProbeResponse,
   HookGuardClientOptions,
   HookGuardRequestOptions,
@@ -85,6 +95,10 @@ export type {
   ReplayBulkResponse,
   ReplayBulkResultItem,
   RotateEndpointHMACSecretRequest,
+  SimulatePlaygroundRequest,
+  SimulatePlaygroundResponse,
+  SyncEndpointsRequest,
+  SyncEndpointsResponse,
   TestDeliveryRequest,
   UpdateEndpointRequest,
 } from './types.js';
@@ -527,6 +541,47 @@ export class HookGuardClient {
       },
       options,
       query,
+    );
+  }
+
+  exportEndpoints(options?: HookGuardRequestOptions): Promise<ExportEndpointsManifest> {
+    return this.jsonRequest<ExportEndpointsManifest>(
+      this.managementBaseUrl,
+      '/api/endpoints/export',
+      {
+        method: 'GET',
+        headers: this.buildHeaders(),
+      },
+      options,
+    );
+  }
+
+  syncEndpoints(request: SyncEndpointsRequest, options?: HookGuardRequestOptions): Promise<SyncEndpointsResponse> {
+    return this.jsonRequest<SyncEndpointsResponse>(
+      this.managementBaseUrl,
+      '/api/endpoints/sync',
+      {
+        method: 'POST',
+        headers: this.buildHeaders('application/json'),
+        body: JSON.stringify(request),
+      },
+      options,
+    );
+  }
+
+  simulatePlayground(
+    request: SimulatePlaygroundRequest,
+    options?: HookGuardRequestOptions,
+  ): Promise<SimulatePlaygroundResponse> {
+    return this.jsonRequest<SimulatePlaygroundResponse>(
+      this.managementBaseUrl,
+      '/api/playground/simulate',
+      {
+        method: 'POST',
+        headers: this.buildHeaders('application/json'),
+        body: JSON.stringify(request),
+      },
+      options,
     );
   }
 }

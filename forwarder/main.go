@@ -774,10 +774,12 @@ type EventPayload struct {
 	Payload           []byte              `json:"payload,omitempty"`
 	HeadersEncrypted  *encryptedBlob      `json:"headers_encrypted,omitempty"`
 	PayloadEncrypted  *encryptedBlob      `json:"payload_encrypted,omitempty"`
-	EncryptionVersion     string              `json:"encryption_version,omitempty"`
-	PayloadSize           int64               `json:"payload_size_bytes"`
-	ReceivedAt            time.Time           `json:"received_at"`
-	OutboundSigningKey string `json:"-"`
+	EncryptionVersion  string            `json:"encryption_version,omitempty"`
+	PayloadSize        int64             `json:"payload_size_bytes"`
+	ReceivedAt         time.Time         `json:"received_at"`
+	OutboundSigningKey string            `json:"-"`
+	CustomHeaders      map[string]string `json:"-"`
+	DeliveryTimeoutMs  int               `json:"-"`
 }
 
 type encryptedHeadersEnvelope struct {
@@ -1405,6 +1407,7 @@ func initServices() {
 		streamTrimmedEntriesTotal,
 		endpointCacheHitsTotal,
 		endpointCacheMissesTotal,
+		forwarderAlertsTotal,
 	)
 	endpointRPSLimit = parsePositiveIntEnv("FORWARDER_ENDPOINT_RPS", endpointRPSDefault)
 	endpointInflightLimit = parsePositiveIntEnv("FORWARDER_ENDPOINT_MAX_INFLIGHT", endpointInflightDefault)
@@ -2143,6 +2146,32 @@ func processReferencedStreamEvent(ctx context.Context, msg redis.XMessage, queue
 			continue
 		}
 
+		deliveryPolicy := loadEndpointDeliveryPolicy(ctx, endpointID)
+		targetEvent.CustomHeaders = deliveryPolicy.CustomHeaders
+		targetEvent.DeliveryTimeoutMs = deliveryPolicy.DeliveryTimeoutMs
+		if !targetEvent.IsManual && deliveryPolicy.FilterRules != nil {
+			matched, filterReason := evaluateFilterRules(deliveryPolicy.FilterRules, targetEvent.Headers, targetEvent.Payload)
+			if !matched {
+				filterBody := "filtered: " + filterReason
+				if len(filterBody) > 1000 {
+					filterBody = filterBody[:1000]
+				}
+				res, filterUpdateErr := db.ExecContext(ctx, `
+					UPDATE deliveries
+					SET status = 'FILTERED', response_status_code = NULL, response_time_ms = 0, response_body = $1, next_retry_at = NULL, retry_lease_id = NULL
+					WHERE id = $2 AND status = 'RETRY_IN_PROGRESS' AND retry_lease_id = $3
+				`, filterBody, targetDeliveryID, initialLeaseID)
+				if filterUpdateErr != nil {
+					return filterUpdateErr
+				}
+				if rows, _ := res.RowsAffected(); rows > 0 {
+					deliveriesTotal.WithLabelValues("filtered").Inc()
+					slog.Info("Delivery filtered by endpoint rule", "delivery_id", targetDeliveryID, "slug", targetEvent.Slug, "reason", filterReason)
+				}
+				continue
+			}
+		}
+
 		circuitOpen, circuitRetryAfter, circuitErr := readEndpointCircuitBreakerState(ctx, endpointID, circuitBreakerThreshold, circuitBreakerOpenSeconds)
 		if circuitErr != nil {
 			endpointCircuitBreakerFallbackTotal.Inc()
@@ -2219,6 +2248,16 @@ func processReferencedStreamEvent(ctx context.Context, msg redis.XMessage, queue
 					"delivery_id", targetDeliveryID,
 					"retry_after_ms", retryAfter.Milliseconds(),
 				)
+				notifyOpsAlertAsync(OpsAlertEvent{
+					Type:       "circuit_breaker_opened",
+					Slug:       targetEvent.Slug,
+					EndpointID: endpointID,
+					DeliveryID: targetDeliveryID,
+					EventID:    eventID,
+					TargetURL:  target.targetURL,
+					Reason:     "circuit_breaker_opened",
+					Details:    fmt.Sprintf("Circuit breaker opened for %dms after consecutive failures.", retryAfter.Milliseconds()),
+				})
 			}
 			nextRetryAt, scheduled, scheduleErr := scheduleRetryFromLease(ctx, targetDeliveryID, 0, initialLeaseID)
 			if scheduleErr != nil {
@@ -2984,7 +3023,13 @@ func forwardRequest(ctx context.Context, targetURL string, deliveryID string, ev
 	if method != http.MethodGet && method != http.MethodHead {
 		body = bytes.NewReader(event.Payload)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, targetWithQuery.String(), body)
+	reqCtx := ctx
+	var reqCancel context.CancelFunc
+	if event.DeliveryTimeoutMs >= minDeliveryTimeoutMs && event.DeliveryTimeoutMs <= maxDeliveryTimeoutMs {
+		reqCtx, reqCancel = context.WithTimeout(ctx, time.Duration(event.DeliveryTimeoutMs)*time.Millisecond)
+		defer reqCancel()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, method, targetWithQuery.String(), body)
 	if err != nil {
 		slog.Error("Error creating request", "delivery_id", deliveryID, "error", err)
 		errMsg := err.Error()
@@ -2999,6 +3044,13 @@ func forwardRequest(ctx context.Context, targetURL string, deliveryID string, ev
 		for _, v := range vals {
 			req.Header.Add(k, v)
 		}
+	}
+	for k, v := range event.CustomHeaders {
+		canon := http.CanonicalHeaderKey(strings.TrimSpace(k))
+		if canon == "" || hopByHopHeaders[canon] || strings.EqualFold(canon, "Content-Length") {
+			continue
+		}
+		req.Header.Set(canon, v)
 	}
 	req.Header.Set("X-HookGuard-Delivery", deliveryID)
 	if event.IsManual {
@@ -4810,17 +4862,20 @@ func processSingleRetry(ctx context.Context, row retryDeliveryRow) {
 		}
 	}
 
+	retryPolicy := loadEndpointDeliveryPolicy(ctx, row.EndpointID)
 	event := EventPayload{
-		DeliveryID:            row.DeliveryID,
-		EventID:               row.EventID,
-		Slug:                  row.Slug,
-		HTTPMethod:            row.HTTPMethod,
-		IsManual:              row.IsManual,
-		Headers:               headers,
-		QueryParams:           queryParams,
-		Payload:               payload,
-		ReceivedAt:            row.ReceivedAt,
+		DeliveryID:         row.DeliveryID,
+		EventID:            row.EventID,
+		Slug:               row.Slug,
+		HTTPMethod:         row.HTTPMethod,
+		IsManual:           row.IsManual,
+		Headers:            headers,
+		QueryParams:        queryParams,
+		Payload:            payload,
+		ReceivedAt:         row.ReceivedAt,
 		OutboundSigningKey: loadOutboundSigningKey(ctx, row.EndpointID),
+		CustomHeaders:      retryPolicy.CustomHeaders,
+		DeliveryTimeoutMs:  retryPolicy.DeliveryTimeoutMs,
 	}
 
 	slog.Info("Retrying delivery", "delivery_id", row.DeliveryID, "attempt", row.RetryCount, "max_retries", maxRetries, "target_url", row.TargetURL)
@@ -4838,6 +4893,16 @@ func processSingleRetry(ctx context.Context, row retryDeliveryRow) {
 				"delivery_id", row.DeliveryID,
 				"retry_after_ms", retryAfter.Milliseconds(),
 			)
+			notifyOpsAlertAsync(OpsAlertEvent{
+				Type:       "circuit_breaker_opened",
+				Slug:       row.Slug,
+				EndpointID: row.EndpointID,
+				DeliveryID: row.DeliveryID,
+				EventID:    row.EventID,
+				TargetURL:  row.TargetURL,
+				Reason:     "circuit_breaker_opened",
+				Details:    fmt.Sprintf("Circuit breaker opened for %dms after retry failure.", retryAfter.Milliseconds()),
+			})
 		}
 		_, scheduled, scheduleErr := scheduleRetryFromLease(ctx, row.DeliveryID, row.RetryCount, row.RetryLeaseID)
 		if scheduleErr != nil {
@@ -5542,6 +5607,15 @@ func pushToDLQStrict(ctx context.Context, fields map[string]interface{}) error {
 		dlqWriteFailuresTotal.Inc()
 		return err
 	}
+	notifyOpsAlertAsync(OpsAlertEvent{
+		Type:       "dlq_delivery_failed",
+		Slug:       fmt.Sprintf("%v", fields["slug"]),
+		DeliveryID: fmt.Sprintf("%v", fields["delivery_id"]),
+		EventID:    fmt.Sprintf("%v", fields["event_id"]),
+		TargetURL:  fmt.Sprintf("%v", fields["target_url"]),
+		Reason:     fmt.Sprintf("%v", fields["reason"]),
+		Details:    fmt.Sprintf("%v", fields["error"]),
+	})
 	return nil
 }
 
@@ -5706,6 +5780,7 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	initAlertNotifier(ctx)
 
 	// Graceful shutdown
 	sigCh := make(chan os.Signal, 1)
