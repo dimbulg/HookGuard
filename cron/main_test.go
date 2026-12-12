@@ -26,8 +26,8 @@ func TestDeleteEventsQuerySyntax(t *testing.T) {
 	if !strings.Contains(deleteEventsQuery, "AND NOT EXISTS (") {
 		t.Error("events cleanup query must skip events with non-terminal deliveries")
 	}
-	if !strings.Contains(deleteEventsQuery, "d.status NOT IN ('SUCCESS', 'FAILED')") {
-		t.Error("events cleanup query must treat only SUCCESS/FAILED as terminal")
+	if !strings.Contains(deleteEventsQuery, "d.status NOT IN ('SUCCESS', 'FAILED', 'FILTERED')") {
+		t.Error("events cleanup query must treat SUCCESS/FAILED/FILTERED as terminal")
 	}
 }
 

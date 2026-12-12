@@ -157,7 +157,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     event_id UUID REFERENCES events(id) ON DELETE CASCADE,
     target_id UUID REFERENCES endpoint_targets(id) ON DELETE SET NULL,
     target_url TEXT,
-    status VARCHAR(20) NOT NULL, -- PENDING, SUCCESS, FAILED, PENDING_RETRY, RETRY_IN_PROGRESS
+    status VARCHAR(20) NOT NULL, -- PENDING, SUCCESS, FAILED, FILTERED, PENDING_RETRY, RETRY_IN_PROGRESS
     response_status_code INT, -- downstream HTTP status code (for example 200)
     response_time_ms INT,
     response_body TEXT, -- first 1000 characters of response body for debugging

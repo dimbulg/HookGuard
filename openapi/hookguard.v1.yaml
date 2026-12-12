@@ -1405,7 +1405,7 @@ components:
           nullable: true
         status:
           type: string
-          enum: [PENDING, SUCCESS, FAILED, PENDING_RETRY, RETRY_IN_PROGRESS]
+          enum: [PENDING, SUCCESS, FAILED, FILTERED, PENDING_RETRY, RETRY_IN_PROGRESS]
         response_status_code:
           type: integer
           nullable: true

@@ -29,7 +29,7 @@ const deleteEventsQuery = `WITH candidates AS (
 	  AND NOT EXISTS (
 		SELECT 1 FROM deliveries d
 		WHERE d.event_id = e.id
-		  AND d.status NOT IN ('SUCCESS', 'FAILED')
+		  AND d.status NOT IN ('SUCCESS', 'FAILED', 'FILTERED')
 	  )
 	ORDER BY e.created_at ASC
 	LIMIT $1

@@ -49,7 +49,7 @@ func TestPayloadPartitionDropFunctionGuardsUnsafeEvents(t *testing.T) {
 			required := []string{
 				"SELECT EXISTS (",
 				"OR NOT EXISTS (",
-				"d.status NOT IN (''SUCCESS'', ''FAILED'')",
+				"d.status NOT IN (''SUCCESS'', ''FAILED'', ''FILTERED'')",
 				"WHERE d.event_id = p.event_id",
 			}
 			for _, snippet := range required {

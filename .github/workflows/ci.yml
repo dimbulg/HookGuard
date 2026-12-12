@@ -33,6 +33,7 @@ jobs:
           bash -n scripts/ci/validate_quickstart_reports.sh
           bash -n scripts/security/scan_secrets.sh
           bash -n scripts/release/create_fresh_public_repo.sh
+          sh -n scripts/install.sh
 
   preflight:
     name: Preflight Checks
