@@ -57,6 +57,31 @@ func FastRandomHex(n int) string {
 	return string(hexOut[:n*2])
 }
 
+// FastRandomHexInto writes 2*n cryptographically random hex bytes into dst
+// (which must have length >= 2*n) with zero heap allocations.
+func FastRandomHexInto(dst []byte, n int) int {
+	if n <= 0 || n > 64 || len(dst) < n*2 {
+		return 0
+	}
+	var raw [64]byte
+	r := randReaderPool.Get().(*pooledRandomReader)
+	if r.pos+n > len(r.buf) {
+		if _, err := io.ReadFull(rand.Reader, r.buf[:]); err != nil {
+			r.pos = len(r.buf)
+			randReaderPool.Put(r)
+			_, _ = rand.Read(raw[:n])
+			hex.Encode(dst[:n*2], raw[:n])
+			return n * 2
+		}
+		r.pos = 0
+	}
+	copy(raw[:n], r.buf[r.pos:r.pos+n])
+	r.pos += n
+	randReaderPool.Put(r)
+	hex.Encode(dst[:n*2], raw[:n])
+	return n * 2
+}
+
 type pooledMAC struct {
 	mac     hash.Hash
 	sum     [sha256.Size]byte
@@ -265,6 +290,39 @@ func checkUnixTolerance(raw string, now time.Time, tolerance time.Duration) bool
 	return diff <= tolerance
 }
 
+// CanonicalHeader returns the canonical HTTP header name for this provider's
+// primary signature header.
+func (v *Verifier) CanonicalHeader() string {
+	return v.canonicalHeader
+}
+
+// Provider returns the normalized provider identifier.
+func (v *Verifier) Provider() string {
+	return v.provider
+}
+
+// HasSecret reports whether signature enforcement is active for this verifier.
+func (v *Verifier) HasSecret() bool {
+	return v.secret != ""
+}
+
+// SecondaryHeaders returns optional (timestampHeader, messageIDHeader) names
+// needed by multi-header providers (Slack, Standard Webhooks, Discord, Twitch).
+func (v *Verifier) SecondaryHeaders() (tsHeader, msgIDHeader string) {
+	switch v.provider {
+	case ProviderSlack:
+		return "X-Slack-Request-Timestamp", ""
+	case ProviderStandardWebhooks:
+		return "Webhook-Timestamp", "Webhook-Id"
+	case ProviderDiscord:
+		return "X-Signature-Timestamp", ""
+	case ProviderTwitch:
+		return "Twitch-Eventsub-Message-Timestamp", "Twitch-Eventsub-Message-Id"
+	default:
+		return "", ""
+	}
+}
+
 // Verify verifies headers+payload against the precompiled Verifier configuration.
 func (v *Verifier) Verify(headers http.Header, payload []byte, now time.Time) VerifyResult {
 	if v.secret == "" {
@@ -273,7 +331,28 @@ func (v *Verifier) Verify(headers http.Header, payload []byte, now time.Time) Ve
 	if v.provider == "" {
 		return VerifyResult{Valid: false, Reason: "unsupported_provider", Details: "Unsupported provider"}
 	}
-	rawSig := trimSpaceASCII(headerCanonical(headers, v.canonicalHeader))
+	rawSig := headerCanonical(headers, v.canonicalHeader)
+	tsKey, idKey := v.SecondaryHeaders()
+	var tsRaw, msgID string
+	if tsKey != "" {
+		tsRaw = headerCanonical(headers, tsKey)
+	}
+	if idKey != "" {
+		msgID = headerCanonical(headers, idKey)
+	}
+	return v.VerifyFast(rawSig, tsRaw, msgID, payload, now)
+}
+
+// VerifyFast verifies raw signature, optional timestamp, and optional message ID
+// strings directly without an http.Header map, allocating 0 bytes on the hot path.
+func (v *Verifier) VerifyFast(rawSig, tsHeader, msgIDHeader string, payload []byte, now time.Time) VerifyResult {
+	if v.secret == "" {
+		return VerifyResult{Valid: true, Reason: "unconfigured", Details: "No signing secret configured"}
+	}
+	if v.provider == "" {
+		return VerifyResult{Valid: false, Reason: "unsupported_provider", Details: "Unsupported provider"}
+	}
+	rawSig = trimSpaceASCII(rawSig)
 	if rawSig == "" {
 		return VerifyResult{Valid: false, Reason: "signature_missing", Details: "Missing signature header"}
 	}
@@ -336,7 +415,7 @@ func (v *Verifier) Verify(headers http.Header, payload []byte, now time.Time) Ve
 		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Shopify HMAC digest mismatch"}
 
 	case ProviderSlack:
-		tsRaw := trimSpaceASCII(headerCanonical(headers, "X-Slack-Request-Timestamp"))
+		tsRaw := trimSpaceASCII(tsHeader)
 		if tsRaw == "" {
 			return VerifyResult{Valid: false, Reason: "signature_missing", Details: "Missing X-Slack-Request-Timestamp header"}
 		}
@@ -358,8 +437,8 @@ func (v *Verifier) Verify(headers http.Header, payload []byte, now time.Time) Ve
 		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Slack HMAC digest mismatch"}
 
 	case ProviderStandardWebhooks:
-		msgID := trimSpaceASCII(headerCanonical(headers, "Webhook-Id"))
-		tsRaw := trimSpaceASCII(headerCanonical(headers, "Webhook-Timestamp"))
+		msgID := trimSpaceASCII(msgIDHeader)
+		tsRaw := trimSpaceASCII(tsHeader)
 		if msgID == "" || tsRaw == "" {
 			return VerifyResult{Valid: false, Reason: "signature_missing", Details: "Missing webhook-id or webhook-timestamp header"}
 		}
@@ -397,7 +476,7 @@ func (v *Verifier) Verify(headers http.Header, payload []byte, now time.Time) Ve
 		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Standard Webhooks signature mismatch"}
 
 	case ProviderDiscord:
-		tsRaw := trimSpaceASCII(headerCanonical(headers, "X-Signature-Timestamp"))
+		tsRaw := trimSpaceASCII(tsHeader)
 		if tsRaw == "" {
 			return VerifyResult{Valid: false, Reason: "signature_missing", Details: "Missing X-Signature-Timestamp header"}
 		}
@@ -478,8 +557,8 @@ func (v *Verifier) Verify(headers http.Header, payload []byte, now time.Time) Ve
 		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Paddle HMAC digest mismatch"}
 
 	case ProviderTwitch:
-		msgID := trimSpaceASCII(headerCanonical(headers, "Twitch-Eventsub-Message-Id"))
-		tsRaw := trimSpaceASCII(headerCanonical(headers, "Twitch-Eventsub-Message-Timestamp"))
+		msgID := trimSpaceASCII(msgIDHeader)
+		tsRaw := trimSpaceASCII(tsHeader)
 		if msgID == "" || tsRaw == "" {
 			return VerifyResult{Valid: false, Reason: "signature_missing", Details: "Missing Twitch EventSub ID or timestamp header"}
 		}

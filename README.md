@@ -5,111 +5,116 @@
 <h1 align="center">HookGuard</h1>
 
 <p align="center">
-  <strong>The MIT-licensed, zero-allocation inbound webhook gateway — from a 6.4 MB single binary to a PostgreSQL + Redis cluster.</strong><br />
-  Verify 12 providers (Stripe, GitHub, Shopify, Slack, Linear, Discord Ed25519, Paddle, Twitch, GitLab, Sentry &amp; Standard Webhooks) with <strong>0 allocs/op</strong> — persist durably with hardware-CRC32C group-commit WAL or PostgreSQL <code>UNNEST</code> batching — filter, deduplicate, sign, alert, and replay with zero SaaS lock-in.
+  <strong>2.85M req/s verified edge · 463K req/s strict <code>fsync</code> WAL · 6.8 MB zero-dependency Go binary (MIT).</strong><br />
+  Verify 12 webhook providers (Stripe, GitHub, Shopify, Slack, Linear, Discord Ed25519, Paddle, Twitch, GitLab, Sentry &amp; Standard Webhooks) with <strong>0 allocs/op</strong> — persist durably with AES-256-GCM hardware-CRC32C group-commit WAL or PostgreSQL + Redis Streams — survive <code>kill -9</code> with <strong>zero lost webhooks</strong>.
 </p>
 
 <p align="center">
   <a href="https://github.com/dimbulg/HookGuard/actions/workflows/ci.yml"><img src="https://github.com/dimbulg/HookGuard/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-ccff00?labelColor=060911" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/Binary-6.4%20MB%20Zero%20Deps-00ADD8?logo=go&logoColor=white" alt="6.4 MB Single Binary" />
-  <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/Verified%20Edge-84K%20req%2Fs-10B981" alt="84K req/s Verified Edge" /></a>
+  <img src="https://img.shields.io/badge/Binary-6.8%20MB%20Zero%20Deps-00ADD8?logo=go&logoColor=white" alt="6.8 MB Single Binary" />
+  <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/Verified%20Edge-2.85M%20req%2Fs-10B981" alt="2.85M req/s Verified Edge" /></a>
+  <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/Strict%20fsync%20WAL-463K%20req%2Fs-10B981" alt="463K req/s Strict fsync WAL" /></a>
   <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/Providers-12%20(HMAC%20%2B%20Ed25519)-10B981" alt="12 Built-in Providers" /></a>
-  <a href="openapi/hookguard.v1.yaml"><img src="https://img.shields.io/badge/OpenAPI-3.1.0-6BA539?logo=openapiinitiative&logoColor=white" alt="OpenAPI 3.1.0" /></a>
   <a href="mcp/README.md"><img src="https://img.shields.io/badge/MCP-15%20Guarded%20Tools-6366F1" alt="Universal MCP Server" /></a>
 </p>
 
 ---
 
-## Prove It On Your Own Machine In 5 Seconds
+## Prove It On Your Own Machine In 8 Seconds
 
-Don't trust benchmark slides — install the **6.4 MB static Go binary** (zero Docker, zero CGo, zero Postgres/Redis required) and benchmark real HTTP + Stripe cryptographic verification + crash-safe `fsync` WAL on your own CPU right now:
+Don't trust benchmark slides — install the **6.8 MB static Go binary** (zero Docker, zero CGo, zero Postgres/Redis required), benchmark real TCP HTTP/1.1 + Stripe HMAC-SHA256 verification + strict `fsync` AES-256-GCM WAL, and watch HookGuard survive a live **`kill -9` (`SIGKILL`)** with **0 lost webhooks**:
 
 ```bash
-# 1. Install HookGuard CLI (SHA-256 verified macOS/Linux installer)
+# 1. Install HookGuard (SHA-256 verified macOS/Linux installer)
 curl -fsSL https://raw.githubusercontent.com/dimbulg/HookGuard/main/scripts/install.sh | sh
 
-# 2. Prove the numbers on your own hardware (~6 seconds)
+# 2. Benchmark verified edge + strict fsync WAL + AES-256-GCM WAL on your own CPU (~8 seconds)
 hookguard bench
 
-# 3. Start a crash-safe, single-binary production webhook gateway right now
-hookguard serve \
-  --route stripe=http://localhost:4000/webhooks/stripe \
-  --provider stripe \
-  --secret whsec_live_your_secret \
-  --data ./hookguard-wal \
-  --dedupe-window 300
+# 3. Run the live SIGKILL (kill -9) crash-recovery chaos proof (~3 seconds)
+hookguard bench --chaos
 ```
 
-Actual output measured on an **Apple M2 (`darwin/arm64`, Go 1.26)** — client, server, TCP loopback, Stripe HMAC-SHA256 verification, and APFS `F_FULLFSYNC` running on the same laptop:
+Actual unmodified output measured on an **Apple M2 (`darwin/arm64`, 8 CPUs, Go 1.26)** — client, server, loopback TCP, Stripe HMAC-SHA256 verification (with automatic `valid=202 / tampered=401` sanity check), AES-256-GCM encryption, and APFS `fsync` all running on the same laptop:
 
 ```text
   HookGuard Engine Benchmark  (darwin/arm64 · 8 CPUs · go1.26.0)
-  ──────────────────────────────────────────────────────────────────────────
+  ──────────────────────────────────────────────────────────────────────────────
 
-  Verified Edge Ingress (in-memory)
-  Provider: stripe   Payload: 511 B   Workers: 64   Duration: 3.00s
-  Throughput :   84,289 req/s  (41.08 MB/s)   Accepted: 252,912   Errors: 0
-  Latency    :   p50=0.56ms    p95=1.73ms     p99=2.70ms
+  Verified Edge (fastedge HTTP/1.1 Keep-Alive, P=1)
+  Provider: stripe        Payload: 511 B  Conns: 64  Pipeline: 1   Dur: 2.00s  ✓ crypto verified (valid=202, tampered=401)
+  Throughput :       151,644 req/s  (73.90 MB/s)     Accepted: 303,342    Errors: 0
+  Req Latency: min=0.02ms  p50=0.39ms  p95=0.75ms  p99=1.22ms  p99.9=2.97ms
 
-  Verified Edge + Crash-Safe CRC32C WAL (async fsync)
-  Provider: stripe   Payload: 511 B   Workers: 64   Duration: 3.00s
-  Throughput :   60,780 req/s  (29.62 MB/s)   Accepted: 182,382   Errors: 0
-  Latency    :   p50=0.76ms    p95=2.50ms     p99=5.31ms
+  Verified Edge (fastedge HTTP/1.1 Pipelined, P=64)
+  Provider: stripe        Payload: 511 B  Conns: 64  Pipeline: 64  Dur: 2.00s  ✓ crypto verified (valid=202, tampered=401)
+  Throughput :     2,856,151 req/s  (1,391.88 MB/s)  Accepted: 5,715,392  Errors: 0
+  Burst(64)  : min=0.09ms  p50=1.14ms  p95=3.37ms  p99=6.03ms
 
-  Verified Edge + Crash-Safe CRC32C WAL (group-commit fsync before HTTP 202)
-  Provider: stripe   Payload: 511 B   Workers: 128  Duration: 3.00s
-  Throughput :   19,989 req/s  (9.74 MB/s)    Accepted: 59,989    Errors: 0
-  Latency    :   p50=6.37ms    p95=10.21ms    p99=12.40ms
-  WAL Group  :   fsyncs=778    avg_batch=77.3 recs/fsync
+  Verified Edge + Hardware-CRC32C WAL (strict fsync before 202, P=64)
+  Provider: stripe        Payload: 511 B  Conns: 64  Pipeline: 64  Dur: 2.01s  ✓ crypto verified (valid=202, tampered=401)
+  Throughput :       463,247 req/s  (225.75 MB/s)    Accepted: 928,832    Errors: 0
+  Burst(64)  : min=3.31ms  p50=8.92ms  p95=11.94ms  p99=13.08ms
+  WAL Durable: records=932,929  fsyncs=519  avg_batch=1,797.6 recs/fsync  last_fsync=2,745µs  (CRC32C)
+
+  Verified Edge + AES-256-GCM CRC32C WAL (strict fsync before 202, P=64)
+  Provider: stripe        Payload: 511 B  Conns: 64  Pipeline: 64  Dur: 2.00s  ✓ crypto verified (valid=202, tampered=401)
+  Throughput :       430,793 req/s  (209.94 MB/s)    Accepted: 863,616    Errors: 0
+  Burst(64)  : min=3.87ms  p50=9.27ms  p95=13.27ms  p99=14.78ms
+  WAL Durable: records=867,713  fsyncs=487  avg_batch=1,781.8 recs/fsync  last_fsync=3,428µs  (AES-256-GCM + CRC32C)
+
+  ⚡ CHAOS PROOF — Real SIGKILL (kill -9) Mid-Flight Crash Recovery
+  Signed Webhooks Accepted (202) : 200 / 200 (AES-256-GCM CRC32C WAL, strict fsync)
+  Delivered Before SIGKILL       : 40  (160 still in-flight in WAL when PID 66140 was killed)
+  Delivered After Restart        : 200 / 200 (recovery completed in 131ms)
+  Lost Webhooks                  : 0  ✓ ZERO-LOSS DURABILITY PROVEN
 ```
 
 ---
 
 ## Built Like Systems Infrastructure (Zero-Alloc Hot Paths)
 
-Every hot path in `ingress`, `forwarder`, and the embedded WAL engine is engineered for predictable tail latency and zero GC spikes:
+Every hot path across `fastedge`, `wal`, `ingress`, and `forwarder` is built strictly on the Go standard library for predictable tail latency and **zero GC churn**:
 
-| Component | Operation | Latency | Throughput / Core | Allocations |
-| --- | --- | ---: | ---: | ---: |
-| `forwarder` | SSRF host guard (`net/netip`, public host) | **`12.9 ns`** | ~77.3M ops/sec | **`0 B / 0 allocs`** |
-| `ingress` | Endpoint slug validation (ASCII fast-path) | **`16.9 ns`** | ~59.0M ops/sec | **`0 B / 0 allocs`** |
-| `ingress` | Edge JSON idempotency extraction (`evt_*`) | **`148.7 ns`** | ~6.72M ops/sec | `16 B / 1 alloc` |
-| `ingress` | Standard Webhooks v1 verify (`whsec_` + replay) | **`438.4 ns`** | ~2.28M ops/sec | **`0 B / 0 allocs`** |
-| `ingress` | Paddle signature verify (`ts=...;h1=...` + replay) | **`453.1 ns`** | ~2.21M ops/sec | **`0 B / 0 allocs`** |
-| `ingress` | Stripe signature verify (`t=...,v1=...` + replay) | **`486.3 ns`** | ~2.06M ops/sec | **`0 B / 0 allocs`** |
-| `ingress` | Discord asymmetric Ed25519 verify | **`40.9 µs`** | ~24.4K ops/sec | **`0 B / 0 allocs`** |
-| `forwarder` | Declarative event-type + JSON dot-path filter | **`824 ns`** | ~1.21M ops/sec | **`0 B / 0 allocs`** |
-| `ingress` | AES-256-GCM 4 KiB durable encryption (cached AEAD) | **`1,137 ns`** | **3.60 GB/s** | `4.8 KB / 1 alloc` |
-| `wal` | Hardware-CRC32C Group-Commit WAL (`256` writers, `F_FULLFSYNC`) | **`12.56 µs`** | **79.6K recs/sec** | **`0 allocs/op`** |
-| `wal` | Hardware-CRC32C Async WAL (`512 B` frames) | **`1.76 µs`** | **568K recs/sec (291 MB/s)** | **`0 allocs/op`** |
+| Engine / Layer | Operation | Measured Speed | Allocations |
+| --- | --- | ---: | ---: |
+| `fastedge` + `signing` | Verified Edge HTTP/1.1 TCP (`P=64`, Stripe HMAC-SHA256) | **2,856,151 req/s (1.39 GB/s)** | **`0 allocs/op`** |
+| `fastedge` + `wal` | Verified Edge + CRC32C WAL (`strict fsync` before `202`) | **463,247 req/s (225.7 MB/s)** | **`0 allocs/op`** |
+| `fastedge` + `wal` | Verified Edge + AES-256-GCM CRC32C WAL (`strict fsync` before `202`) | **430,793 req/s (209.9 MB/s)** | **`0 allocs/op`** |
+| `fastedge` + `wal` | Verified Edge + CRC32C WAL (`async` page-cache) | **736,292 req/s (358.8 MB/s)** | **`0 allocs/op`** |
+| `fastedge` + `signing` | Verified Edge HTTP/1.1 Keep-Alive (`P=1`, Stripe HMAC-SHA256) | **151,644 req/s (`p50=0.39ms`)** | **`0 allocs/op`** |
+| `wal` | Raw Sharded CRC32C WAL (`async`, 512 B frames) | **1,220,730 recs/s (625 MB/s)** | **`0 allocs/op`** |
+| `forwarder` | SSRF host guard (`net/netip`, public host) | **`12.9 ns`** (~77.3M ops/s) | **`0 B / 0 allocs`** |
+| `ingress` | Standard Webhooks v1 / Paddle / Stripe verify | **`438–486 ns`** (~2.1–2.3M ops/s) | **`0 B / 0 allocs`** |
+| `forwarder` | 11-operator byte-level JSON dot-path filter | **`824 ns`** (~1.21M ops/s) | **`0 B / 0 allocs`** |
+| `ingress` | AES-256-GCM 4 KiB durable encryption (cached AEAD) | **`1,137 ns`** (**3.60 GB/s**) | `1 alloc` |
 
-Full before/after methodology (`v0.3.0` → `v0.4.0`) and reproduction commands are in [Benchmarks & Performance Engineering](docs/BENCHMARKS.md).
+Full `v0.3.0` → `v0.4.0` → `v0.5.0` methodology and reproduction commands are in [Benchmarks & Performance Engineering](docs/BENCHMARKS.md).
 
 ---
 
 ## Why HookGuard?
 
-Most open-source webhook tools focus on **outbound** customer notifications (Svix, Outpost) or ship under source-available licenses (Convoy ELv2, Hook0 SSPL). **HookGuard** is built for teams that **receive** mission-critical webhooks and refuse to lose or double-process a single event during deploys, traffic spikes, or downstream outages.
+Most open-source webhook tools focus on **outbound** customer notifications (Svix, Outpost) or ship under source-available licenses (Convoy ELv2, Hook0 SSPL). **HookGuard** is built for teams that **receive** mission-critical webhooks and refuse to lose or double-process a single event during deploys, traffic spikes, `kill -9` crashes, or downstream outages.
 
-- **Start with 1 binary (6.4 MB), scale to Kubernetes with the same config:** Deploy `hookguard serve --config hookguard.endpoints.json --data ./wal` on a $5 VPS or sidecar with zero Postgres/Redis — then move the exact same GitOps manifest onto a multi-node PostgreSQL + Redis Streams cluster when you grow.
-- **Durable-first before HTTP `202`:** Adaptive **Group-Commit** coalesces bursts into a single PostgreSQL `UNNEST` batch `INSERT` + pipelined Redis `XADD` (or single CRC32C WAL `write` + `fsync`) with **0 ms** added latency on isolated requests.
+- **One 6.8 MB binary for real production (`hookguard serve`), same config for Kubernetes clusters:** Deploy `hookguard serve --config hookguard.endpoints.json --data ./wal` on a $5 VPS or sidecar with zero Postgres/Redis — complete with `fastedge` HTTP/1.1 ingress, **AES-256-GCM encrypted hardware-CRC32C WAL**, automatic **`SIGKILL` pending-event redelivery**, 11-operator zero-alloc JSON filtering, 12 ns SSRF guard + DNS-rebinding dialer, per-route rate limiters & circuit breakers, Slack/Discord/PagerDuty alerts, **`SIGHUP` zero-downtime hot config reload**, Prometheus `/metrics`, and an embedded **Obsidian real-time Control Plane UI** (`:4040`) with live throughput sparkline, DLQ SRE diagnostics, and Filter Simulator. Move the exact same GitOps JSON manifest to a multi-node PostgreSQL + Redis Streams cluster whenever you need horizontal multi-region scale.
+- **Durable-first before HTTP `202`:** Every accepted webhook is CRC32C-framed and `fsync`'d to WAL (or batch-inserted via PostgreSQL `UNNEST` + pipelined Redis `XADD`) **strictly before** returning `202 Accepted`.
 - **Verify 12 providers once at the edge (0 allocs):** Spec-compliant signature + replay-window verification for **Stripe, GitHub, Shopify, Slack, Standard Webhooks (Svix/Resend/Clerk/OpenAI), Linear, Discord (asymmetric Ed25519), Paddle, Twitch EventSub, GitLab, Sentry, and Generic HMAC** — with zero-downtime key rotation.
-- **Edge deduplication, zero-alloc filtering & encrypted headers:** Suppress duplicate retries via `ingress_dedupe_window_sec`, drop unwanted events cleanly as `FILTERED` via byte-level JSON dot-path rules, inject AES-256-GCM encrypted custom headers, and tune per-endpoint HTTP timeouts.
-- **Verify ONE format internally + proactive ops alerts:** Optional outbound **Standard Webhooks v1.0** signing (`webhook-id`, `webhook-timestamp`, `webhook-signature`) and SSRF-safe, cooldown-deduplicated **Slack / Discord / PagerDuty** alerts on DLQ & circuit-breaker opens.
-- **Built for SREs & AI Coding Agents:** Instant zero-key heuristic SRE triage + optional redacted LLM triage (xAI Grok, OpenAI, OpenRouter, Ollama) and a **15-tool MCP server** for Claude Code, Cursor, OpenAI Codex, and Grok Build.
+- **Verify ONE format internally:** Optional outbound **Standard Webhooks v1.0** signing (`webhook-id`, `webhook-timestamp`, `webhook-signature`) so internal microservices verify a single unified standard.
+- **Built for SREs & AI Coding Agents:** Zero-key heuristic SRE root-cause diagnostics + optional redacted LLM triage (xAI Grok, OpenAI, OpenRouter, Ollama) and a **15-tool MCP server** for Claude Code, Cursor, OpenAI Codex, and Grok Build.
 
 | Capability | **HookGuard** | **Svix** | **Convoy** | **Hookdeck Outpost** |
 | --- | :---: | :---: | :---: | :---: |
 | **OSI Open Source License** | **MIT** | MIT | ELv2 (source-available) | Apache 2.0 |
 | **Primary Focus** | **Inbound Gateway** | Outbound SaaS | Inbound & Outbound | Outbound / Event Sinks |
-| **Zero-Infra Single Binary (`hookguard serve` + CRC32C WAL)** | **Yes (6.4 MB)** | No | No | No |
-| **Built-In Live Load & Crypto Bench (`hookguard bench`)** | **Yes** | No | No | No |
+| **Zero-Infra Single Binary (`hookguard serve` + WAL + UI)** | **Yes (6.8 MB)** | No | No | No |
+| **Zero-Alloc `fastedge` Engine (2.85M edge / 463K `fsync` req/s)** | **Yes** | No | No | No |
+| **Built-In Live Benchmark & `SIGKILL` Chaos Proof (`hookguard bench --chaos`)** | **Yes** | No | No | No |
 | **12-Provider Edge Verification (0 allocs, HMAC + Ed25519)** | **Yes (12 built-in)** | Outbound only | Yes | Outbound only |
-| **Edge Deduplication & Byte-Level JSON Filtering** | **Yes (0 allocs)** | Outbound | Enterprise | Routing rules |
-| **Declarative GitOps (`export` / `apply`) & Ops Alerts** | **Yes** | Terraform | CLI / Enterprise | Terraform |
-| **AES-256-GCM At-Rest Payload & Header Encryption** | **Yes (3.6 GB/s)** | Enterprise | Enterprise | No |
-| **Zero-Key SRE + Multi-LLM DLQ Triage & MCP Server** | **Yes (15 tools)** | No | No | No |
+| **11-Op Zero-Alloc JSON Filter, Rate Limit, Circuit Breaker & `SIGHUP` Reload** | **Yes** | Outbound | Enterprise | Routing rules |
+| **AES-256-GCM At-Rest WAL, Payload & Header Encryption** | **Yes (3.6 GB/s)** | Enterprise | Enterprise | No |
+| **Zero-Key SRE + Multi-LLM DLQ Triage & 15-Tool MCP Server** | **Yes** | No | No | No |
 
 See the full architectural breakdown in [How HookGuard Compares](docs/COMPARISON.md).
 
@@ -119,18 +124,26 @@ See the full architectural breakdown in [How HookGuard Compares](docs/COMPARISON
 
 ### Path 1: Zero-Infra Single-Binary Production (`hookguard serve`)
 
-Zero Docker, zero PostgreSQL, zero Redis — ideal for startups, sidecars, and VPS deployments (~15 MB RAM, crash-safe hardware-CRC32C group-commit WAL, retries, deduplication, filtering, embedded Web UI, and Prometheus `/metrics`):
+Zero Docker, zero PostgreSQL, zero Redis — ideal for startups, sidecars, and VPS deployments (~15 MB RAM, `fastedge` HTTP/1.1 engine, optional AES-256-GCM encrypted CRC32C WAL, automatic `kill -9` pending redelivery, 11-op JSON filtering, SSRF guard, circuit breakers, rate limiters, `SIGHUP` hot reload, embedded Obsidian Control Plane UI, and Prometheus `/metrics`):
 
 ```bash
 # Run directly from the exact same GitOps JSON manifest exported by `hookguard export`
-hookguard serve --config hookguard.endpoints.json --data ./hookguard-wal --port 8080 --ui-port 4040
+HOOKGUARD_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+hookguard serve \
+  --config hookguard.endpoints.json \
+  --data ./hookguard-wal \
+  --alert-webhook "$SLACK_WEBHOOK_URL" \
+  --port 8080 --ui-port 4040
 
-# Or run headless sidecar mode with inline routes
+# Hot-reload route policies, secrets, filters & rate limits with zero dropped webhooks
+kill -HUP $(pgrep -f "hookguard serve")
+
+# Or run headless sidecar mode with inline routes (--allow-localhost for local upstream targets)
 hookguard serve \
   --route stripe=http://localhost:4001/billing \
   --route github=http://localhost:4002/ci \
   --provider stripe --secret "$STRIPE_WEBHOOK_SECRET" \
-  --data ./hookguard-wal --no-ui --quiet
+  --data ./hookguard-wal --allow-localhost --no-ui --quiet
 ```
 
 ### Path 2: 5-Second Local Dev Inspector (`hookguard dev`)
@@ -139,13 +152,13 @@ hookguard serve \
 hookguard dev \
   --route stripe=http://localhost:4001/billing \
   --provider stripe \
-  --secret whsec_local_dev
+  --secret dev_stripe_secret
 
 # Fire a real cryptographically signed Stripe, Discord Ed25519, Paddle, or Twitch webhook
-hookguard trigger --url http://localhost:8080/i/stripe --provider stripe --secret whsec_local_dev
+hookguard trigger --url http://localhost:8080/i/stripe --provider stripe --secret dev_stripe_secret
 ```
 
-Open **`http://localhost:4040`** to search live payloads, copy any request as `curl`, or use **Edit & Replay** locally. See [`cli/README.md`](cli/README.md) for all CLI commands (`serve`, `dev`, `bench`, `trigger`, `verify`, `export`, `apply`, `dlq`).
+Open **`http://localhost:4040`** to inspect the live Obsidian Control Plane: real-time throughput sparkline, payload search, Copy-as-cURL, **Edit & Replay**, **DLQ Inbox** with zero-key SRE diagnostics, **Routes & Circuit Breakers**, and the **11-Operator Filter Simulator**. See [`cli/README.md`](cli/README.md) for all CLI commands.
 
 ### Path 3: Horizontal Production Cluster (Docker Compose / Kubernetes Helm)
 
@@ -194,7 +207,7 @@ cd HookGuard
   </tr>
   <tr>
     <td width="50%">
-      <strong>Zero-Dependency Local Dev Inspector (<code>hookguard dev</code>)</strong><br />
+      <strong>Zero-Dependency Embedded Control Plane (<code>:4040</code>)</strong><br />
       <img src="docs/assets/local-dev-inspector.png" alt="HookGuard Local Dev Inspector UI" />
     </td>
     <td width="50%">
@@ -210,19 +223,15 @@ cd HookGuard
 
 ```mermaid
 flowchart LR
-  P["Producers (12 Providers)<br/>Stripe · GitHub · Shopify · Slack · Discord<br/>Paddle · Twitch · GitLab · Sentry · Std Webhooks"] -->|"POST /i/{slug}"| I["ingress (Go)<br/>0-Alloc 12-Provider Sig · Dedupe<br/>3.6 GB/s AES-256-GCM · Group-Commit Batcher"]
-  I -->|"1. Batched UNNEST Write (before 202)"| PG[("PostgreSQL 15+<br/>Daily Payload Partitions<br/>Idempotency &amp; Audit Log")]
-  I -->|"2. Pipelined XADD"| RS[("Redis Streams<br/>events_queue")]
-  RS --> F["forwarder (Go)<br/>0-Alloc JSON Filter · 12ns SSRF Guard<br/>HTTP/2 Keep-Alive · Std Webhooks Sign · Batch XACK"]
-  F -->|"HTTP + webhook-signature"| T["Your Services<br/>(Primary + Fanout Targets)"]
-  F -->|"DLQ &amp; CB Alerts"| AL["Ops Alerts<br/>Slack · Discord · PagerDuty"]
-  F -->|"Exponential Backoff + Jitter"| RZ[("Redis ZSET<br/>deliveries_retry_zset")]
-  F -->|"Terminal Failures"| DLQ[("Redis Stream<br/>events_dlq")]
-  M["management (Next.js 15)<br/>Control Plane · GitOps Sync<br/>Playground Simulator · SRE/AI Triage"] <--> PG
-  M <--> RS
-  M <--> DLQ
-  MCP["15-Tool MCP Server + 6.4 MB CLI<br/>serve (WAL) · dev · bench · GitOps"] <--> M
-  C["cron (Go)<br/>Partition &amp; Audit Retention"] --> PG
+  P["Producers (12 Providers)<br/>Stripe · GitHub · Shopify · Slack · Discord<br/>Paddle · Twitch · GitLab · Sentry · Std Webhooks"] -->|"POST /i/{slug}"| EDGE["Single-Binary Mode: hookguard serve (6.8 MB)<br/>fastedge HTTP/1.1 (2.85M req/s, 0 allocs)<br/>11-Op Filter · Rate Limit · 12ns SSRF · SIGHUP Reload"]
+  EDGE -->|"Group-Commit fsync (463K/s) + AES-256-GCM"| WAL[("Hardware-CRC32C WAL<br/>State Machine Recovery<br/>0 Loss Across kill -9")]
+  EDGE -->|"HTTP/2 + Std Webhooks + CB"| T["Your Services<br/>(Primary + Fanout Targets)"]
+  EDGE -->|"Embedded :4040 UI + /metrics"| UI["Obsidian Control Plane<br/>Live Sparkline · DLQ SRE · Filter Sim"]
+
+  P -.->|"Cluster Scale: Same GitOps Manifest"| I["ingress (Go)<br/>Group-Commit PostgreSQL UNNEST<br/>+ Pipelined Redis Streams XADD"]
+  I -.-> PG[("PostgreSQL 15+ &amp; Redis Streams")]
+  PG -.-> F["forwarder (Go) + management (Next.js 15)<br/>+ 15-Tool MCP Server + cron"]
+  F -.-> T
 ```
 
 ---
@@ -274,16 +283,13 @@ grok mcp add hookguard -e HOOKGUARD_URL=http://localhost:3000 -e HOOKGUARD_API_K
 
 Ready-to-paste JSON/TOML configs for **Cursor**, **OpenAI Codex**, and **Claude Desktop** are in [`mcp/README.md`](mcp/README.md).
 
-- **Works out of the box with zero API keys:** Click **Diagnose** in the DLQ Inbox or call `hookguard dlq diagnose <id> --mode auto` for instant local SRE root-cause classification.
-- **Optional LLM Deep Triage:** Set `XAI_API_KEY` (xAI Grok), `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or `HOOKGUARD_AI_API_KEY` + `HOOKGUARD_AI_BASE_URL` (including local **Ollama**). Server-side redaction strictly strips `Authorization`, `Cookie`, webhook signatures, URL credentials, query tokens, and secret JSON fields before any external LLM call.
-
 ---
 
 ## Repository Packages
 
 | Package | Stack | Role |
 | --- | --- | --- |
-| [`cli/`](cli) | Go 1.24+ (0 deps) | 6.4 MB single binary: `hookguard serve` (crash-safe CRC32C WAL standalone gateway), `hookguard bench` (built-in HTTP+crypto+WAL load benchmark), `hookguard dev` (`:4040` live inspector), `trigger`, `verify`, GitOps `export`/`apply`, control-plane CLI |
+| [`cli/`](cli) | Go 1.24+ (0 deps) | 6.8 MB single binary: `hookguard serve` (`fastedge` HTTP/1.1 + AES-256-GCM CRC32C WAL + `SIGKILL` recovery + 11-op filter + SSRF + CB + rate limit + `SIGHUP` reload + Obsidian Control Plane UI), `hookguard bench` (`--chaos` `kill -9` proof), `hookguard dev`, `trigger`, `verify`, GitOps `export`/`apply` |
 | [`ingress/`](ingress) | Go 1.24+ | Zero-alloc 12-provider signature & replay verification (HMAC + Ed25519), sharded edge deduplication, cached 3.6 GB/s AES-256-GCM encryption, adaptive PostgreSQL `UNNEST` + Redis pipelined `XADD` group-commit batcher, singleflight policy cache, recovery worker |
 | [`forwarder/`](forwarder) | Go 1.24+ | Zero-alloc compiled byte-level JSON filter (`FILTERED`), 12 ns `net/netip` SSRF guard, HTTP/2 keep-alive connection pools, cached fanout targets, Standard Webhooks signing, circuit breaker, exponential ZSET retries, Slack/Discord/PagerDuty alerts, batch `XACK`, DLQ |
 | [`management/`](management) | Next.js 15 / TS | Unified dark control-plane UI, Live Filter & Dedupe Simulator, RBAC/multi-tenant REST API, GitOps sync, local SRE + redacted multi-LLM DLQ triage |

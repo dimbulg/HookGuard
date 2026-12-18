@@ -2,6 +2,9 @@ package wal
 
 import (
 	"bufio"
+	"crypto/aes"
+	"crypto/cipher"
+	cryptorand "crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -21,22 +24,26 @@ const (
 	magic0           = 'H'
 	magic1           = 'G'
 	formatVersion    = 1
+	formatVersionEnc = 2 // AES-256-GCM encrypted payload (12-byte nonce + ciphertext+tag)
 	headerSize       = 20
+	aesNonceSize     = 12
 	maxPayloadBytes  = 16 * 1024 * 1024 // 16 MiB safety cap per frame
 	defaultSegBytes  = 64 * 1024 * 1024 // 64 MiB per segment
 	defaultMaxSegs   = 16
-	defaultBatchSize = 256
-	defaultBatchWait = 750 * time.Microsecond
-	queueCapacity    = 8192
+	defaultBatchSize = 4096
+	defaultBatchWait = 250 * time.Microsecond
+	queueCapacity    = 32768
 )
 
 // RecordType identifies the logical record stored inside a WAL frame.
 type RecordType uint8
 
 const (
-	RecordEvent   RecordType = 1
-	RecordAttempt RecordType = 2
-	RecordDLQ     RecordType = 3
+	RecordEvent     RecordType = 1
+	RecordAttempt   RecordType = 2
+	RecordDLQ       RecordType = 3
+	RecordDelivered RecordType = 4
+	RecordFiltered  RecordType = 5
 )
 
 // SyncMode controls durability guarantees of Append calls.
@@ -61,6 +68,7 @@ type Options struct {
 	MaxBatchSize    int
 	MaxBatchWait    time.Duration
 	AsyncSyncEvery  time.Duration
+	EncryptionKey   []byte // Optional 32-byte AES-256-GCM key for at-rest WAL frame encryption
 }
 
 // Record represents a decoded WAL entry yielded during Replay.
@@ -90,10 +98,11 @@ var (
 )
 
 type appendReq struct {
-	recType RecordType
-	tsNs    int64
-	payload []byte
-	done    chan error
+	recType  RecordType
+	tsNs     int64
+	payload  []byte
+	payloads [][]byte
+	done     chan error
 }
 
 // WAL is a crash-safe, hardware-CRC32C framed, segmented write-ahead log with
@@ -101,6 +110,7 @@ type appendReq struct {
 type WAL struct {
 	dir  string
 	opts Options
+	aead cipher.AEAD
 
 	fileMu       sync.Mutex
 	activeFile   *os.File
@@ -110,6 +120,11 @@ type WAL struct {
 
 	queue   chan *appendReq
 	reqPool sync.Pool
+
+	// Owned exclusively by flushLoop (no lock required).
+	nonceBuf   [4096]byte
+	noncePos   int
+	encScratch []byte
 
 	closed atomic.Bool
 	stopCh chan struct{}
@@ -145,7 +160,22 @@ func Open(dir string, opts Options) (*WAL, error) {
 		opts.MaxBatchWait = defaultBatchWait
 	}
 	if opts.AsyncSyncEvery <= 0 {
-		opts.AsyncSyncEvery = 100 * time.Millisecond
+		opts.AsyncSyncEvery = 50 * time.Millisecond
+	}
+
+	var aead cipher.AEAD
+	if len(opts.EncryptionKey) > 0 {
+		if len(opts.EncryptionKey) != 32 {
+			return nil, fmt.Errorf("wal: EncryptionKey must be 32 bytes, got %d", len(opts.EncryptionKey))
+		}
+		block, err := aes.NewCipher(opts.EncryptionKey)
+		if err != nil {
+			return nil, fmt.Errorf("wal: init AES cipher: %w", err)
+		}
+		aead, err = cipher.NewGCM(block)
+		if err != nil {
+			return nil, fmt.Errorf("wal: init AES-GCM: %w", err)
+		}
 	}
 
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -153,10 +183,12 @@ func Open(dir string, opts Options) (*WAL, error) {
 	}
 
 	w := &WAL{
-		dir:    dir,
-		opts:   opts,
-		queue:  make(chan *appendReq, queueCapacity),
-		stopCh: make(chan struct{}),
+		dir:      dir,
+		opts:     opts,
+		aead:     aead,
+		queue:    make(chan *appendReq, queueCapacity),
+		noncePos: 4096,
+		stopCh:   make(chan struct{}),
 	}
 	w.reqPool.New = func() any {
 		return &appendReq{done: make(chan error, 1)}
@@ -221,16 +253,57 @@ func (w *WAL) Append(recType RecordType, payload []byte) error {
 	req.recType = recType
 	req.tsNs = time.Now().UTC().UnixNano()
 	req.payload = payload
+	req.payloads = nil
 
 	select {
 	case w.queue <- req:
 	case <-w.stopCh:
+		req.payload = nil
 		w.reqPool.Put(req)
 		return ErrClosed
 	}
 
 	err := <-req.done
 	req.payload = nil
+	w.reqPool.Put(req)
+	return err
+}
+
+// AppendBatch durably appends a slice of framed CRC32C records in a single
+// group-commit operation. Under SyncGroupCommit, it blocks until the batch is
+// written and fsynced to stable storage.
+func (w *WAL) AppendBatch(recType RecordType, payloads [][]byte) error {
+	if len(payloads) == 0 {
+		return nil
+	}
+	if len(payloads) == 1 {
+		return w.Append(recType, payloads[0])
+	}
+	if w.closed.Load() {
+		return ErrClosed
+	}
+	for _, p := range payloads {
+		if len(p) > maxPayloadBytes {
+			return ErrPayloadLarge
+		}
+	}
+
+	req := w.reqPool.Get().(*appendReq)
+	req.recType = recType
+	req.tsNs = time.Now().UTC().UnixNano()
+	req.payload = nil
+	req.payloads = payloads
+
+	select {
+	case w.queue <- req:
+	case <-w.stopCh:
+		req.payloads = nil
+		w.reqPool.Put(req)
+		return ErrClosed
+	}
+
+	err := <-req.done
+	req.payloads = nil
 	w.reqPool.Put(req)
 	return err
 }
@@ -263,9 +336,10 @@ func (w *WAL) Replay(fn func(Record) error) error {
 				_ = f.Close()
 				return fmt.Errorf("wal: read header segment %d: %w", segID, err)
 			}
-			if hdr[0] != magic0 || hdr[1] != magic1 || hdr[2] != formatVersion {
+			if hdr[0] != magic0 || hdr[1] != magic1 || (hdr[2] != formatVersion && hdr[2] != formatVersionEnc) {
 				break
 			}
+			ver := hdr[2]
 			recType := RecordType(hdr[3])
 			payLen := binary.LittleEndian.Uint32(hdr[4:8])
 			wantCRC := binary.LittleEndian.Uint32(hdr[8:12])
@@ -280,6 +354,21 @@ func (w *WAL) Replay(fn func(Record) error) error {
 			gotCRC := computeFrameCRC(hdr[2:8], hdr[12:20], payload)
 			if gotCRC != wantCRC {
 				break
+			}
+			if ver == formatVersionEnc {
+				if w.aead == nil {
+					_ = f.Close()
+					return errors.New("wal: encountered encrypted WAL frame without EncryptionKey")
+				}
+				if len(payload) < aesNonceSize+w.aead.Overhead() {
+					break
+				}
+				plain, decErr := w.aead.Open(nil, payload[:aesNonceSize], payload[aesNonceSize:], nil)
+				if decErr != nil {
+					_ = f.Close()
+					return fmt.Errorf("wal: decrypt frame in segment %d: %w", segID, decErr)
+				}
+				payload = plain
 			}
 			if err := fn(Record{
 				Type:        recType,
@@ -342,19 +431,28 @@ func (w *WAL) Close() error {
 	return closeErr
 }
 
+func reqCount(req *appendReq) int {
+	if req.payloads != nil {
+		return len(req.payloads)
+	}
+	return 1
+}
+
 func (w *WAL) flushLoop() {
 	defer w.wg.Done()
 	maxBatch := w.opts.MaxBatchSize
 	batch := make([]*appendReq, 0, maxBatch)
 	// Reusable contiguous write buffer avoids per-batch heap allocations.
-	writeBuf := make([]byte, 0, 256*1024)
-	lastBatchSize := 1
+	writeBuf := make([]byte, 0, 512*1024)
+	lastBatchRecs := 1
 
 	for {
 		batch = batch[:0]
+		batchRecs := 0
 		select {
 		case first := <-w.queue:
 			batch = append(batch, first)
+			batchRecs += reqCount(first)
 		case <-w.stopCh:
 			w.drainOnShutdown(&batch, &writeBuf)
 			return
@@ -362,24 +460,26 @@ func (w *WAL) flushLoop() {
 
 		// Immediately drain any already-queued concurrent writers.
 	drainNow:
-		for len(batch) < maxBatch {
+		for batchRecs < maxBatch {
 			select {
 			case next := <-w.queue:
 				batch = append(batch, next)
+				batchRecs += reqCount(next)
 			default:
 				break drainNow
 			}
 		}
 
-		// Adaptive group-commit window: zero delay for isolated requests,
-		// microsecond coalescing during concurrent bursts.
-		if w.opts.SyncMode == SyncGroupCommit && w.opts.MaxBatchWait > 0 && len(batch) < maxBatch && (len(batch) > 1 || lastBatchSize > 1) {
+		// Adaptive group-commit window: zero delay for isolated requests or
+		// already-saturated bursts; brief coalescing when a burst is ramping up.
+		if w.opts.SyncMode == SyncGroupCommit && w.opts.MaxBatchWait > 0 && batchRecs < maxBatch && batchRecs < 256 && (batchRecs > 1 || lastBatchRecs > 1) {
 			timer := time.NewTimer(w.opts.MaxBatchWait)
 		coalesce:
-			for len(batch) < maxBatch {
+			for batchRecs < maxBatch {
 				select {
 				case next := <-w.queue:
 					batch = append(batch, next)
+					batchRecs += reqCount(next)
 				case <-timer.C:
 					break coalesce
 				case <-w.stopCh:
@@ -394,7 +494,7 @@ func (w *WAL) flushLoop() {
 			}
 		}
 
-		lastBatchSize = len(batch)
+		lastBatchRecs = batchRecs
 		w.commitBatch(batch, &writeBuf)
 	}
 }
@@ -422,8 +522,21 @@ func (w *WAL) commitBatch(batch []*appendReq, writeBuf *[]byte) {
 		return
 	}
 	totalLen := 0
+	totalRecs := 0
+	extraPerFrame := 0
+	if w.aead != nil {
+		extraPerFrame = aesNonceSize + w.aead.Overhead()
+	}
 	for _, req := range batch {
-		totalLen += headerSize + len(req.payload)
+		if req.payloads != nil {
+			totalRecs += len(req.payloads)
+			for _, p := range req.payloads {
+				totalLen += headerSize + len(p) + extraPerFrame
+			}
+		} else {
+			totalRecs++
+			totalLen += headerSize + len(req.payload) + extraPerFrame
+		}
 	}
 	buf := (*writeBuf)[:0]
 	if cap(buf) < totalLen {
@@ -434,16 +547,32 @@ func (w *WAL) commitBatch(batch []*appendReq, writeBuf *[]byte) {
 	hdr[0] = magic0
 	hdr[1] = magic1
 	hdr[2] = formatVersion
+	if w.aead != nil {
+		hdr[2] = formatVersionEnc
+	}
 
 	for _, req := range batch {
-		hdr[3] = byte(req.recType)
-		binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(req.payload)))
-		binary.LittleEndian.PutUint64(hdr[12:20], uint64(req.tsNs))
-		crc := computeFrameCRC(hdr[2:8], hdr[12:20], req.payload)
-		binary.LittleEndian.PutUint32(hdr[8:12], crc)
-
-		buf = append(buf, hdr[:]...)
-		buf = append(buf, req.payload...)
+		if req.payloads != nil {
+			for i, p := range req.payloads {
+				var rErr error
+				buf, rErr = w.encodeFrame(buf, &hdr, req.recType, req.tsNs+int64(i), p)
+				if rErr != nil {
+					for _, r := range batch {
+						r.done <- rErr
+					}
+					return
+				}
+			}
+		} else {
+			var rErr error
+			buf, rErr = w.encodeFrame(buf, &hdr, req.recType, req.tsNs, req.payload)
+			if rErr != nil {
+				for _, r := range batch {
+					r.done <- rErr
+				}
+				return
+			}
+		}
 	}
 
 	w.fileMu.Lock()
@@ -478,12 +607,12 @@ func (w *WAL) commitBatch(batch []*appendReq, writeBuf *[]byte) {
 	}
 	w.fileMu.Unlock()
 
-	if cap(buf) <= 8*1024*1024 {
+	if cap(buf) <= 16*1024*1024 {
 		*writeBuf = buf[:0]
 	}
 
 	if writeErr == nil {
-		w.recordsWritten.Add(int64(len(batch)))
+		w.recordsWritten.Add(int64(totalRecs))
 		w.bytesWritten.Add(int64(len(buf)))
 		w.batchesCommitted.Add(1)
 	}
@@ -491,6 +620,38 @@ func (w *WAL) commitBatch(batch []*appendReq, writeBuf *[]byte) {
 	for _, req := range batch {
 		req.done <- writeErr
 	}
+}
+
+func (w *WAL) encodeFrame(dst []byte, hdr *[headerSize]byte, recType RecordType, tsNs int64, raw []byte) ([]byte, error) {
+	framePayload := raw
+	if w.aead != nil {
+		if w.noncePos+aesNonceSize > len(w.nonceBuf) {
+			if _, rErr := io.ReadFull(cryptorand.Reader, w.nonceBuf[:]); rErr != nil {
+				return dst, rErr
+			}
+			w.noncePos = 0
+		}
+		nonce := w.nonceBuf[w.noncePos : w.noncePos+aesNonceSize]
+		w.noncePos += aesNonceSize
+		need := aesNonceSize + len(raw) + w.aead.Overhead()
+		if cap(w.encScratch) < need {
+			w.encScratch = make([]byte, aesNonceSize, need)
+		} else {
+			w.encScratch = w.encScratch[:aesNonceSize]
+		}
+		copy(w.encScratch, nonce)
+		framePayload = w.aead.Seal(w.encScratch, nonce, raw, nil)
+	}
+
+	hdr[3] = byte(recType)
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(framePayload)))
+	binary.LittleEndian.PutUint64(hdr[12:20], uint64(tsNs))
+	crc := computeFrameCRC(hdr[2:8], hdr[12:20], framePayload)
+	binary.LittleEndian.PutUint32(hdr[8:12], crc)
+
+	dst = append(dst, hdr[:]...)
+	dst = append(dst, framePayload...)
+	return dst, nil
 }
 
 func (w *WAL) asyncSyncLoop() {
@@ -615,7 +776,7 @@ func healSegment(path string) (validRecords int64, truncatedBytes int64, err err
 			// Torn header at tail.
 			break
 		}
-		if hdr[0] != magic0 || hdr[1] != magic1 || hdr[2] != formatVersion {
+		if hdr[0] != magic0 || hdr[1] != magic1 || (hdr[2] != formatVersion && hdr[2] != formatVersionEnc) {
 			break
 		}
 		payLen := binary.LittleEndian.Uint32(hdr[4:8])

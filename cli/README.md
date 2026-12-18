@@ -1,9 +1,9 @@
 # HookGuard CLI (`hookguard`)
 
-Zero-dependency **6.4 MB** Go single binary containing:
-- **`hookguard serve`** — zero-infra standalone production webhook gateway backed by a crash-safe hardware-CRC32C group-commit WAL (zero Docker, zero PostgreSQL, zero Redis).
-- **`hookguard bench`** — built-in HTTP + cryptographic + WAL throughput & latency benchmark (proves performance on your own hardware in 5 seconds, or load-tests any live webhook URL).
-- **`hookguard dev`** — local multi-route webhook gateway + `:4040` live inspector UI with search and **Edit & Replay**.
+Zero-dependency **6.8 MB** Go single binary containing:
+- **`hookguard serve`** — zero-infra standalone production webhook gateway powered by the zero-alloc `fastedge` HTTP/1.1 engine (**2.85M req/s** verified edge / **463K req/s** strict `fsync` WAL), optional **AES-256-GCM** encrypted hardware-CRC32C WAL with automatic **`SIGKILL` (`kill -9`)** pending-event redelivery, 11-operator zero-alloc JSON dot-path filtering, 12 ns SSRF guard + DNS-rebinding dialer, per-route rate limiters & circuit breakers, Slack/Discord/PagerDuty ops alerts, **`SIGHUP` zero-downtime hot reload**, Prometheus `/metrics`, and an embedded Obsidian Control Plane UI (`:4040`).
+- **`hookguard bench`** — built-in HTTP/1.1 + cryptographic + strict `fsync` WAL benchmark with automatic `valid=202 / tampered=401` crypto sanity verification, `--pipeline` tuning, live `--url` load testing, and **`--chaos`** live `SIGKILL` (`kill -9`) zero-loss proof.
+- **`hookguard dev`** — local multi-route webhook gateway + `:4040` Obsidian live inspector UI with search, Copy-as-cURL, **Edit & Replay**, DLQ SRE diagnostics, and Filter Simulator.
 - **`hookguard trigger` / `verify`** — 12-provider cryptographic signing and offline verification (including Discord Ed25519).
 - **`hookguard export` / `apply`** & control-plane commands — declarative GitOps config-as-code (`${ENV_VAR}` expansion) and DLQ triage/replay.
 
@@ -16,45 +16,54 @@ curl -fsSL https://raw.githubusercontent.com/dimbulg/HookGuard/main/scripts/inst
 # Or install via Go 1.24+
 go install github.com/dimbulg/HookGuard/cli/cmd/hookguard@latest
 
-# Or build locally in this repository (~6.4 MB stripped static binary)
+# Or build locally in this repository (~6.8 MB stripped static binary)
 cd cli && go build -ldflags="-s -w" -o /usr/local/bin/hookguard ./cmd/hookguard
 ```
 
 Prebuilt macOS, Linux, and Windows binaries (`amd64` + `arm64`) are attached to every [GitHub Release](https://github.com/dimbulg/HookGuard/releases).
 
-## Benchmark Your Hardware In 5 Seconds (`bench`)
+## Benchmark & `SIGKILL` Chaos Proof (`bench`)
 
 ```bash
-# Run built-in HTTP + Stripe HMAC-SHA256 + Crash-Safe CRC32C WAL group-commit benchmark
+# Run all 4 self-contained scenarios (Keep-Alive P=1, Pipelined P=64, Strict fsync WAL, AES-256-GCM fsync WAL)
 hookguard bench
 
-# Benchmark strict fsync durability with 128 workers
-hookguard bench --mode wal-sync --provider stripe --concurrency 128 --duration 5s
+# Prove zero-loss durability across a real mid-flight SIGKILL (kill -9) crash
+hookguard bench --chaos
+
+# Benchmark async page-cache WAL mode
+hookguard bench --mode wal-async --duration 3s
 
 # Load-test any live HookGuard ingress or third-party webhook endpoint with real signatures
 hookguard bench \
   --url http://localhost:8080/i/payments \
   --provider standard_webhooks \
-  --secret whsec_your_secret \
+  --secret your_outbound_secret \
   --concurrency 64 \
+  --pipeline 32 \
   --duration 10s \
   --json
 ```
 
 ## Single-Binary Production Mode (`serve`) — Zero Postgres / Zero Redis
 
-Run a crash-safe production webhook gateway from a single binary (~15 MB RAM) with automatic torn-tail WAL recovery, hardware CRC32C framing, group-commit `fsync` before HTTP `202`, edge deduplication, event-type filtering, retries, DLQ logging, embedded Inspector UI, and Prometheus `/metrics`:
+Run a crash-safe production webhook gateway from a single binary (~15 MB RAM):
 
 ```bash
-# Run from the exact same GitOps JSON manifest used by full Postgres+Redis clusters
+# Full production gateway from GitOps JSON manifest with AES-256-GCM encrypted WAL & ops alerts
+HOOKGUARD_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
 hookguard serve \
   --config hookguard.endpoints.json \
   --data ./hookguard-wal \
   --sync group-commit \
+  --alert-webhook "$SLACK_WEBHOOK_URL" \
   --port 8080 \
   --ui-port 4040
 
-# Or run as a headless sidecar with inline routes
+# Zero-downtime hot-reload of hookguard.endpoints.json (or click "Hot Reload" in :4040 UI)
+kill -HUP $(pgrep -f "hookguard serve")
+
+# Headless sidecar mode with inline routes (--allow-localhost permits local upstream targets)
 hookguard serve \
   --route stripe=http://localhost:4001/billing \
   --route github=http://localhost:4002/ci \
@@ -63,44 +72,53 @@ hookguard serve \
   --dedupe-window 300 \
   --filter-events "payment_intent.*,invoice.paid" \
   --data ./hookguard-wal \
+  --allow-localhost \
   --no-ui --quiet
 ```
 
+### Key `serve` Flags
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--config` | `""` | GitOps JSON manifest (`hookguard export` schema, expands `${ENV_VAR}`, supports `SIGHUP` & `POST /api/reload`) |
+| `--data` | `./hookguard-wal` | Directory for hardware-CRC32C WAL segments & crash-recovery state machine |
+| `--sync` | `group-commit` | Durability mode: `group-commit` (`fsync` before `202`), `async`, or `none` |
+| `--encryption-key` | `$HOOKGUARD_ENCRYPTION_KEY` | Optional 32-byte (64-char hex or base64) AES-256-GCM key for at-rest WAL encryption |
+| `--shards` | `0` (auto) | WAL lanes (`0` = 1 unified fsync coalescer for `group-commit`, multi-lane for `async`) |
+| `--fast-edge` | `true` | Zero-allocation HTTP/1.1 pipelined ingress engine (`false` falls back to stdlib `net/http`) |
+| `--allow-localhost` | `false` | Permits forwarding to localhost/RFC1918 targets (strict SSRF + DNS-rebinding guard is ON by default) |
+| `--alert-webhook` | `$HOOKGUARD_ALERT_WEBHOOK` | SSRF-safe Slack, Discord, PagerDuty, or generic ops alert webhook URL |
+| `--no-ui` / `--quiet` | `false` | Headless sidecar mode (disables `:4040` UI / per-request access logs) |
+
+## Embedded Obsidian Control Plane (`http://localhost:4040`)
+
+Every `hookguard serve` and `hookguard dev` instance embeds a zero-CDN real-time control plane (`:4040`) with:
+- **Live Telemetry & HTML5 Canvas Sparkline:** Real-time RPS, accepted/delivered/filtered/DLQ counters, WAL fsyncs & average batch size.
+- **Live Stream:** Search, status filters, Copy-as-cURL, and inline **Edit & Replay** with target URL override.
+- **DLQ Inbox:** Deterministic **zero-key SRE root-cause diagnostics** (classifying `5xx`, `401/403`, `404`, `422`, `429`, timeouts, TLS, SSRF blocks, and open circuits) plus 1-click **Safe Replay** and **Replay All DLQ**.
+- **Routes & Health:** Per-slug providers, rate limits, filter counts, live circuit breaker states (`CLOSED` / `OPEN` / `HALF_OPEN`), and 1-click **Hot Reload Manifest**.
+- **Filter Simulator:** Test 11-operator JSON dot-path filter rules live against the compiled byte-level engine with nanosecond latency reporting.
+
 ## 5-Second Local Dev Mode (`dev`)
 
-Start a local webhook gateway, multi-service router, signature verifier, auto-retrying forwarder, and embedded live web inspector with **Edit & Replay** and live search:
-
 ```bash
-# Single service with Stripe verification, optional WAL persistence & Standard Webhooks outbound signing
 hookguard dev \
   --port 8080 \
   --ui-port 4040 \
-  --forward http://localhost:4000/webhooks \
-  --provider stripe \
-  --secret whsec_local_dev \
-  --outbound-secret whsec_your_base64_signing_key \
-  --wal ./dev-wal
-
-# Multi-service local routing (route /i/stripe and /i/github to separate local ports)
-hookguard dev \
   --route stripe=http://localhost:4001/billing \
-  --route github=http://localhost:4002/ci
+  --route github=http://localhost:4002/ci \
+  --provider stripe \
+  --secret dev_stripe_secret \
+  --wal ./dev-wal
 ```
-
-Open `http://localhost:4040` to inspect incoming payloads in real time, filter by path/payload, copy any event as `curl`, or use **Edit & Replay** to tweak payloads and re-fire at your local server.
 
 ## Send Signed Test Webhooks (`trigger`) — 12 Providers
 
 ```bash
-# Stripe (t=...,v1=...)
-hookguard trigger --url http://localhost:8080/i/payments --provider stripe --secret whsec_local_dev
-
-# Discord (Asymmetric Ed25519), Paddle (ts;h1), Twitch EventSub, GitLab, Sentry, GitHub, Shopify, Slack, Standard Webhooks, Linear
+hookguard trigger --url http://localhost:8080/i/payments --provider stripe --secret dev_stripe_secret
 hookguard trigger --url http://localhost:8080/i/bot --provider discord --secret discord_dev_seed
-hookguard trigger --url http://localhost:8080/i/billing --provider paddle --secret pdl_dev_key
+hookguard trigger --url http://localhost:8080/i/billing --provider paddle --secret paddle_dev_key
 hookguard trigger --url http://localhost:8080/i/stream --provider twitch --secret twitch_dev_key
-
-# Mini load burst (25 events)
 hookguard trigger --url http://localhost:8080/i/demo --provider generic --count 25
 ```
 
@@ -109,25 +127,18 @@ hookguard trigger --url http://localhost:8080/i/demo --provider generic --count 
 ```bash
 cat webhook.json | hookguard verify \
   --provider stripe \
-  --secret whsec_local_dev \
+  --secret dev_stripe_secret \
   --signature "t=1750000000,v1=..."
 ```
 
 ## Declarative GitOps Config-as-Code (`export` & `apply`)
 
-Export endpoints (with secrets redacted) and declaratively sync across environments with `${ENV_VAR}` secret expansion:
-
 ```bash
 export HOOKGUARD_URL=http://localhost:3000
 export HOOKGUARD_API_KEY=your-api-key
 
-# Export current org endpoints to JSON (also accepted directly by `hookguard serve --config`)
 hookguard export -o hookguard.endpoints.json
-
-# Preview create/update/unchanged diff safely
 hookguard apply -f hookguard.endpoints.json --dry-run
-
-# Apply declaratively (expands ${STRIPE_WEBHOOK_SECRET} etc. locally before syncing)
 hookguard apply -f hookguard.endpoints.json
 ```
 
@@ -140,7 +151,7 @@ hookguard endpoints create \
   --slug stripe-prod \
   --target https://api.yourapp.com/webhooks \
   --provider stripe \
-  --secret whsec_live \
+  --secret live_stripe_secret \
   --dedupe-window 3600 \
   --filter-events "payment_intent.*,invoice.paid" \
   --timeout-ms 5000

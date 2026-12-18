@@ -18,20 +18,21 @@ type GitOpsManifest struct {
 }
 
 type GitOpsEndpointConfig struct {
-	Slug                     string              `json:"slug"`
-	TargetURL                string              `json:"target_url"`
-	FanoutTargetURLs         []string            `json:"fanout_target_urls,omitempty"`
-	IsActive                 *bool               `json:"is_active,omitempty"`
-	IngressProvider          string              `json:"ingress_provider,omitempty"`
-	IngressHMACSecret        string              `json:"ingress_hmac_secret,omitempty"`
-	OutboundSigningSecret    string              `json:"outbound_signing_secret,omitempty"`
-	IngressDedupeWindowSec   int                 `json:"ingress_dedupe_window_sec,omitempty"`
-	DeliveryTimeoutMs        int                 `json:"delivery_timeout_ms,omitempty"`
-	DeliveryFilterRules      *GitOpsFilterRules  `json:"delivery_filter_rules,omitempty"`
-}
-
-type GitOpsFilterRules struct {
-	EventTypes []string `json:"event_types,omitempty"`
+	Slug                      string            `json:"slug"`
+	TargetURL                 string            `json:"target_url"`
+	FanoutTargetURLs          []string          `json:"fanout_target_urls,omitempty"`
+	IsActive                  *bool             `json:"is_active,omitempty"`
+	IngressProvider           string            `json:"ingress_provider,omitempty"`
+	IngressHMACSecret         string            `json:"ingress_hmac_secret,omitempty"`
+	OutboundSigningSecret     string            `json:"outbound_signing_secret,omitempty"`
+	IngressDedupeWindowSec    int               `json:"ingress_dedupe_window_sec,omitempty"`
+	DeliveryTimeoutMs         int               `json:"delivery_timeout_ms,omitempty"`
+	DeliveryFilterRules       *FilterRules      `json:"delivery_filter_rules,omitempty"`
+	CustomHeaders             map[string]string `json:"custom_headers,omitempty"`
+	RateLimitPerSec           float64           `json:"rate_limit_per_sec,omitempty"`
+	RateLimitBurst            int               `json:"rate_limit_burst,omitempty"`
+	CircuitBreakerThreshold   int               `json:"circuit_breaker_threshold,omitempty"`
+	CircuitBreakerCooldownSec int               `json:"circuit_breaker_cooldown_sec,omitempty"`
 }
 
 // LoadManifestFile parses a HookGuard GitOps JSON manifest and expands ${ENV_VAR}
@@ -79,16 +80,22 @@ func LoadManifestFile(path string, defaultMaxRetries int) (map[string]RoutePolic
 			filterEvents = ep.DeliveryFilterRules.EventTypes
 		}
 		out[slug] = RoutePolicy{
-			Slug:             slug,
-			Targets:          targets,
-			Provider:         provider,
-			Secret:           strings.TrimSpace(ep.IngressHMACSecret),
-			OutboundSecret:   strings.TrimSpace(ep.OutboundSigningSecret),
-			DedupeWindowSec:  ep.IngressDedupeWindowSec,
-			FilterEventTypes: filterEvents,
-			MaxRetries:       defaultMaxRetries,
-			TimeoutMs:        ep.DeliveryTimeoutMs,
-			Active:           active,
+			Slug:                      slug,
+			Targets:                   targets,
+			Provider:                  provider,
+			Secret:                    strings.TrimSpace(ep.IngressHMACSecret),
+			OutboundSecret:            strings.TrimSpace(ep.OutboundSigningSecret),
+			DedupeWindowSec:           ep.IngressDedupeWindowSec,
+			FilterEventTypes:          filterEvents,
+			FilterRules:               ep.DeliveryFilterRules,
+			CustomHeaders:             ep.CustomHeaders,
+			RateLimitPerSec:           ep.RateLimitPerSec,
+			RateLimitBurst:            ep.RateLimitBurst,
+			CircuitBreakerThreshold:   ep.CircuitBreakerThreshold,
+			CircuitBreakerCooldownSec: ep.CircuitBreakerCooldownSec,
+			MaxRetries:                defaultMaxRetries,
+			TimeoutMs:                 ep.DeliveryTimeoutMs,
+			Active:                    active,
 		}
 	}
 	return out, nil

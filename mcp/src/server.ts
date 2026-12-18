@@ -39,7 +39,7 @@ function formatError(error: unknown) {
 export function createHookGuardMcpServer(client: HookGuardMcpClient): McpServer {
   const server = new McpServer({
     name: 'hookguard',
-    version: '0.4.0',
+    version: '0.5.0',
   });
 
   server.registerTool(

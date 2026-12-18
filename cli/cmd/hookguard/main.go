@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -20,11 +22,12 @@ import (
 	"github.com/dimbulg/HookGuard/cli/internal/api"
 	"github.com/dimbulg/HookGuard/cli/internal/bench"
 	"github.com/dimbulg/HookGuard/cli/internal/devserver"
+	"github.com/dimbulg/HookGuard/cli/internal/fastedge"
 	"github.com/dimbulg/HookGuard/cli/internal/signing"
 	"github.com/dimbulg/HookGuard/cli/internal/wal"
 )
 
-var version = "0.4.0"
+var version = "0.5.0"
 
 type stringSliceFlag []string
 
@@ -106,7 +109,8 @@ Control-Plane Commands (uses HOOKGUARD_URL & HOOKGUARD_API_KEY):
 
 Quick Examples:
   hookguard bench
-  hookguard serve --route stripe=http://localhost:4001/billing --provider stripe --secret whsec_prod --data ./hookguard-wal
+  hookguard bench --chaos
+  hookguard serve --route stripe=http://localhost:4001/billing --provider stripe --secret whsec_prod --data ./hookguard-wal --allow-localhost
   hookguard serve --config hookguard.endpoints.json --data ./hookguard-wal
   hookguard dev --route stripe=http://localhost:4001/billing --route github=http://localhost:4002/ci
   hookguard trigger --url http://localhost:8080/i/stripe --provider stripe --secret whsec_local
@@ -290,14 +294,41 @@ func runDev(args []string) error {
 	}
 }
 
+func decodeWALKey(raw string) ([]byte, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if len(trimmed) == 64 {
+		if b, err := hex.DecodeString(trimmed); err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	if b, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(trimmed); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	if len(trimmed) == 32 {
+		return []byte(trimmed), nil
+	}
+	return nil, errors.New("encryption key must be 32 raw bytes, 64 hex chars, or 44-char base64")
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	configPath := fs.String("config", "", "Path to HookGuard GitOps JSON manifest (same format as `hookguard export`, expands ${ENV_VAR})")
+	configPath := fs.String("config", "", "Path to HookGuard GitOps JSON manifest (same format as `hookguard export`, expands ${ENV_VAR}, supports SIGHUP hot-reload)")
 	dataDir := fs.String("data", "./hookguard-wal", "Directory for crash-safe hardware-CRC32C WAL segments")
 	syncModeStr := fs.String("sync", "group-commit", "WAL durability mode: group-commit (fsync before 202) | async | none")
+	shards := fs.Int("shards", 0, "Number of WAL lanes (0 = auto: 1 unified group-commit lane, or multi-lane for async)")
+	encKeyFlag := fs.String("encryption-key", envOr("HOOKGUARD_ENCRYPTION_KEY", ""), "Optional 32-byte (hex/base64) AES-256-GCM key for at-rest WAL encryption")
 	port := fs.Int("port", 8080, "Ingress HTTP port")
-	uiPort := fs.Int("ui-port", 4040, "Embedded Inspector UI & Prometheus /metrics port")
-	noUI := fs.Bool("no-ui", false, "Disable embedded Inspector UI server (headless sidecar mode)")
+	uiPort := fs.Int("ui-port", 4040, "Embedded Control Plane UI & Prometheus /metrics port")
+	noUI := fs.Bool("no-ui", false, "Disable embedded Control Plane UI server (headless sidecar mode)")
+	fastEdgeMode := fs.Bool("fast-edge", true, "Use zero-allocation HTTP/1.1 fast-path edge engine with pipelined WAL group-commit")
+	allowLocalhost := fs.Bool("allow-localhost", false, "Allow forwarding to localhost/private IPs (disables strict SSRF guard for local testing)")
+	alertWebhook := fs.String("alert-webhook", envOr("HOOKGUARD_ALERT_WEBHOOK", ""), "Optional Slack/Discord/PagerDuty ops alert webhook URL")
 	quiet := fs.Bool("quiet", false, "Disable per-request access logs for peak throughput")
 	workers := fs.Int("workers", 64, "Concurrent outbound delivery workers")
 	forward := fs.String("forward", "", "Comma-separated default target URL(s)")
@@ -315,6 +346,10 @@ func runServe(args []string) error {
 	}
 
 	syncMode, err := devserver.ParseSyncMode(*syncModeStr)
+	if err != nil {
+		return err
+	}
+	encKey, err := decodeWALKey(*encKeyFlag)
 	if err != nil {
 		return err
 	}
@@ -369,10 +404,12 @@ func runServe(args []string) error {
 	srv, err := devserver.NewWithError(devserver.Config{
 		IngressPort:      *port,
 		UIPort:           *uiPort,
+		ConfigPath:       *configPath,
 		ForwardURLs:      forwardURLs,
 		Routes:           routes,
 		RoutePolicies:    routePolicies,
 		StrictRoutes:     strictRoutes,
+		StrictSSRF:       !*allowLocalhost,
 		Provider:         normProvider,
 		IngressSecret:    *secret,
 		OutboundSecret:   *outboundSecret,
@@ -380,8 +417,11 @@ func runServe(args []string) error {
 		MaxRetries:       *maxRetries,
 		DedupeWindowSec:  *dedupeWindowSec,
 		FilterEventTypes: filterPatterns,
+		AlertWebhookURL:  *alertWebhook,
 		WALDir:           *dataDir,
 		WALSyncMode:      syncMode,
+		WALShards:        *shards,
+		WALEncryptionKey: encKey,
 		WorkerCount:      *workers,
 		Quiet:            *quiet,
 		ModeLabel:        "standalone-wal",
@@ -392,12 +432,23 @@ func runServe(args []string) error {
 	}
 	defer srv.Close()
 
-	ingressHTTP := &http.Server{
-		Addr:              fmt.Sprintf(":%d", *port),
-		Handler:           srv.IngressHandler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       90 * time.Second,
+	var (
+		fastSrv     *fastedge.Server
+		ingressHTTP *http.Server
+	)
+	if *fastEdgeMode {
+		fastSrv = fastedge.NewServer(fastedge.ServerConfig{
+			Handler: srv.FastIngressHandler(),
+		})
+	} else {
+		ingressHTTP = &http.Server{
+			Addr:              fmt.Sprintf(":%d", *port),
+			Handler:           srv.IngressHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       90 * time.Second,
+		}
 	}
+
 	var uiHTTP *http.Server
 	if !*noUI {
 		uiHTTP = &http.Server{
@@ -407,29 +458,54 @@ func runServe(args []string) error {
 		}
 	}
 
+	engineLabel := "fastedge HTTP/1.1 (zero-alloc pipelined)"
+	if !*fastEdgeMode {
+		engineLabel = "net/http stdlib"
+	}
+	encLabel := "plain CRC32C"
+	if len(encKey) == 32 {
+		encLabel = "AES-256-GCM + CRC32C"
+	}
+	ssrfLabel := "strict (RFC1918/loopback/metadata blocked)"
+	if *allowLocalhost {
+		ssrfLabel = "relaxed (--allow-localhost)"
+	}
+
 	fmt.Printf("\n  \x1b[32;1mHookGuard Standalone Gateway\x1b[0m (v%s · single-binary · zero Postgres/Redis)\n\n", version)
-	fmt.Printf("  Ingress URL   : http://localhost:%d/i/<slug>\n", *port)
+	fmt.Printf("  Ingress URL   : http://localhost:%d/i/<slug>  [%s]\n", *port, engineLabel)
 	if uiHTTP != nil {
-		fmt.Printf("  Inspector UI  : http://localhost:%d\n", *uiPort)
+		fmt.Printf("  Control Plane : http://localhost:%d\n", *uiPort)
 		fmt.Printf("  Metrics       : http://localhost:%d/metrics\n", *uiPort)
 	} else {
 		fmt.Printf("  Metrics       : http://localhost:%d/metrics\n", *port)
 	}
-	fmt.Printf("  WAL Storage   : %s (sync=%s, hardware CRC32C)\n", *dataDir, *syncModeStr)
-	if st, ok := srv.WALStats(); ok && (st.RecoveredRecords > 0 || st.TruncatedTailBytes > 0) {
-		fmt.Printf("  WAL Recovery  : recovered=%d records, healed_tail=%d bytes\n", st.RecoveredRecords, st.TruncatedTailBytes)
+	if st, ok := srv.WALStats(); ok {
+		fmt.Printf("  WAL Storage   : %s (sync=%s, lanes=%d, %s)\n", *dataDir, st.SyncMode, st.Shards, encLabel)
+		if st.RecoveredRecords > 0 || st.TruncatedTailBytes > 0 || srv.RecoveredPendingCount() > 0 {
+			fmt.Printf("  WAL Recovery  : recovered=%d records, healed_tail=%d bytes, auto_redelivering=%d pending\n",
+				st.RecoveredRecords, st.TruncatedTailBytes, srv.RecoveredPendingCount())
+		}
 	}
+	fmt.Printf("  SSRF Guard    : %s\n", ssrfLabel)
 	if len(routePolicies) > 0 {
-		fmt.Printf("  GitOps Config : %s (%d endpoints loaded)\n", *configPath, len(routePolicies))
+		fmt.Printf("  GitOps Config : %s (%d endpoints, SIGHUP hot-reload enabled)\n", *configPath, len(routePolicies))
 	}
 	fmt.Printf("  Workers       : %d outbound delivery workers (max_retries=%d)\n\n", *workers, *maxRetries)
 
 	errCh := make(chan error, 2)
-	go func() {
-		if err := ingressHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("ingress server: %w", err)
-		}
-	}()
+	if fastSrv != nil {
+		go func() {
+			if err := fastSrv.ListenAndServe(fmt.Sprintf(":%d", *port)); err != nil {
+				errCh <- fmt.Errorf("fastedge ingress server: %w", err)
+			}
+		}()
+	} else {
+		go func() {
+			if err := ingressHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("ingress server: %w", err)
+			}
+		}()
+	}
 	if uiHTTP != nil {
 		go func() {
 			if err := uiHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -438,33 +514,56 @@ func runServe(args []string) error {
 		}()
 	}
 
+	hupCh := make(chan os.Signal, 2)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	defer signal.Stop(hupCh)
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
-	select {
-	case err := <-errCh:
-		return err
-	case <-sigCh:
-		fmt.Println("\nGracefully shutting down HookGuard standalone gateway...")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = ingressHTTP.Shutdown(ctx)
-		if uiHTTP != nil {
-			_ = uiHTTP.Shutdown(ctx)
+	for {
+		select {
+		case err := <-errCh:
+			return err
+		case <-hupCh:
+			n, rErr := srv.ReloadConfig()
+			if rErr != nil {
+				fmt.Fprintf(os.Stderr, "  \x1b[31m[RELOAD FAILED]\x1b[0m %v (keeping previous route table)\n", rErr)
+			} else {
+				fmt.Printf("  \x1b[32m[RELOAD OK]\x1b[0m Hot-reloaded %d endpoints from %s with zero downtime\n", n, *configPath)
+			}
+		case <-sigCh:
+			fmt.Println("\nGracefully shutting down HookGuard standalone gateway...")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if fastSrv != nil {
+				_ = fastSrv.Close()
+			}
+			if ingressHTTP != nil {
+				_ = ingressHTTP.Shutdown(ctx)
+			}
+			if uiHTTP != nil {
+				_ = uiHTTP.Shutdown(ctx)
+			}
+			return srv.Close()
 		}
-		return srv.Close()
 	}
 }
 
 func runBench(args []string) error {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
-	targetURL := fs.String("url", "", "Optional live target URL (omit to benchmark HookGuard's built-in engine locally)")
-	mode := fs.String("mode", "all", "Self-contained mode: all (memory + wal-sync) | memory | wal-sync | wal-async")
+	targetURL := fs.String("url", "", "Optional live target URL (omit to benchmark HookGuard's built-in fastedge engine locally)")
+	mode := fs.String("mode", "all", "Self-contained mode: all (keepalive + pipelined + wal-sync + wal-encrypted) | keepalive | pipelined | wal-sync | wal-encrypted | wal-async")
 	provider := fs.String("provider", "stripe", "Webhook signature provider (stripe|standard_webhooks|github|discord|paddle|...)")
 	secret := fs.String("secret", "", "Signing secret (auto-generated for self-contained benchmarks)")
-	concurrency := fs.Int("concurrency", 0, "Concurrent HTTP keep-alive workers (default: min(128, NumCPU*8))")
-	duration := fs.Duration("duration", 3*time.Second, "Duration per benchmark scenario (e.g. 3s, 10s)")
+	concurrency := fs.Int("concurrency", 0, "Concurrent TCP connections (default: min(64, NumCPU*8))")
+	pipeline := fs.Int("pipeline", 64, "Pipelined HTTP/1.1 requests per TCP burst (1..128)")
+	shards := fs.Int("shards", 0, "WAL shard lanes (0 = auto)")
+	duration := fs.Duration("duration", 2*time.Second, "Duration per benchmark scenario (e.g. 2s, 10s)")
 	payloadBytes := fs.Int("payload-bytes", 512, "Approximate JSON webhook payload size in bytes")
+	chaos := fs.Bool("chaos", false, "Run live SIGKILL (kill -9) mid-flight crash-recovery zero-loss proof")
+	chaosEvents := fs.Int("chaos-events", 200, "Number of signed webhooks to fire during --chaos proof")
 	jsonOut := fs.Bool("json", false, "Emit machine-readable JSON report")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -476,8 +575,12 @@ func runBench(args []string) error {
 		Provider:     *provider,
 		Secret:       *secret,
 		Concurrency:  *concurrency,
+		Pipeline:     *pipeline,
+		Shards:       *shards,
 		Duration:     *duration,
 		PayloadBytes: *payloadBytes,
+		Chaos:        *chaos,
+		ChaosEvents:  *chaosEvents,
 		JSONOutput:   *jsonOut,
 		Output:       os.Stdout,
 	})

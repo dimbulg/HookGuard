@@ -199,7 +199,7 @@ func SignRequest(provider string, secret string, payload []byte, now time.Time) 
 	}
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
-	headers.Set("User-Agent", "HookGuard-CLI/0.4.0")
+	headers.Set("User-Agent", "HookGuard-CLI/0.5.0")
 
 	sigHeader := DefaultHeader(norm)
 	ts := strconv.FormatInt(now.UTC().Unix(), 10)
