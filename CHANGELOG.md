@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
+Systems-engineering performance overhaul, zero-allocation hot paths, embedded crash-safe hardware-CRC32C WAL, single-binary standalone gateway (`hookguard serve`), and built-in HTTP + crypto + WAL benchmark (`hookguard bench`).
+
+### Added
+
+- **Zero-Dependency Crash-Safe Hardware-CRC32C WAL Engine (`cli/internal/wal/`):**
+  - Pure Go stdlib segmented binary WAL (20-byte frames with hardware-accelerated Castagnoli `CRC32C`), adaptive group-commit `fsync` (0 ms delay for isolated requests, up to 256 records/fsync under burst — **~79.6K strict `F_FULLFSYNC` recs/sec** and **~568K async recs/sec**, `0 allocs/op` on Apple M2), automatic segment rotation & retention pruning, and deterministic torn-tail crash healing on startup.
+- **Single-Binary Zero-Infra Production Gateway (`hookguard serve`):**
+  - Run a full crash-safe inbound webhook gateway from one **6.4 MB** static binary without Docker, PostgreSQL, or Redis.
+  - Consumes the exact same GitOps `hookguard.endpoints.json` manifest exported by `hookguard export` (with `${ENV_VAR}` expansion), providing per-slug 12-provider signature verification, edge deduplication, event-type filtering, bounded delivery worker pool with exponential retries, DLQ logging, embedded `:4040` Inspector UI (optional `--no-ui`), and Prometheus `/metrics`.
+- **Built-In Webhook Engine & Live Load Benchmark (`hookguard bench`):**
+  - Self-contained 5-second loopback benchmark proving real HTTP/1.1 keep-alive + Stripe/Discord/Standard Webhooks verification + crash-safe CRC32C WAL throughput (**84,289 req/s** verified edge in-memory, **60,780 req/s** async WAL, **19,989 req/s** strict group-commit `fsync` before HTTP `202` on Apple M2), plus `--url` mode to load-test any live webhook receiver with fresh provider signatures and `--json` CI output.
+- **Adaptive Group-Commit Batch Ingest Engine (`ingress/batcher.go`):**
+  - Coalesces concurrent bursts into a single PostgreSQL `UNNEST` multi-row `INSERT` (one WAL `fsync`) plus a single pipelined Redis `XADD` strictly **before** HTTP `202 Accepted`, with automatic per-row isolation fallback and zero artificial delay on isolated requests (`INGRESS_BATCH_INGEST_ENABLED`, `INGRESS_BATCH_MAX_SIZE`, `INGRESS_BATCH_MAX_WAIT_MS`, `INGRESS_BATCH_WORKERS`, `INGRESS_ACCESS_LOG`).
+
+### Changed & Optimized
+
+- **`ingress/` Zero-Allocation Cryptography & Hot Path (`ingress/crypto_fast.go`, `ingress/providers.go`, `ingress/dedupe.go`):**
+  - Cached `cipher.AEAD` (`atomic.Pointer`) + pooled 4 KiB CSPRNG nonce reader + raw durable encryption without intermediate base64 round-trips (**3.60 GB/s** on 4 KiB AES-256-GCM, 3.1–4.2× faster, 8× fewer allocations).
+  - Zero-copy streaming HMAC with pooled keyed `hmac.Hash` states and stack-allocated signature parsing across all 12 providers (**`0 B/op, 0 allocs/op`** for Stripe, Standard Webhooks, Paddle, and Discord Ed25519).
+  - Byte-level top-level JSON idempotency extractor (**6.3× faster**, `148.7 ns`, 23.5× less memory), 64-shard `RWMutex` dedupe cache, zero-alloc ASCII slug validation (`16.9 ns`, `0 allocs`), `singleflight` + `RWMutex` policy cache eliminating thundering-herd DB lookups, `uuid.EnableRandPool()`, pooled body reader, and zero-alloc `202 Accepted` JSON writer.
+- **`forwarder/` Zero-Alloc Filter Engine, 12 ns SSRF Guard & Keep-Alive Discipline (`forwarder/perf_fast.go`, `forwarder/filter.go`, `forwarder/signing.go`):**
+  - Precompiled filter plans + byte-level raw JSON dot-path walker (**`0 B/op, 0 allocs/op`**, down from 34 allocs / 1,560 B, 2.5× faster).
+  - `net/netip`-based SSRF host guard (`12.9 ns`, **`0 B/op, 0 allocs/op`**, **12.2× faster**).
+  - Cached `cipher.AEAD` decryption, single-HMAC reset reuse for outbound Standard Webhooks signing (12× less RAM, 10.5× fewer allocs), bounded `resp.Body` draining + `MaxIdleConns: 512` / `MaxIdleConnsPerHost: 128` / HTTP/2 keep-alive pooling, cached fanout targets, and coalesced multi-ID Redis `XACK` batching.
+- **`cron/` Retention Consistency:**
+  - Treated terminal `FILTERED` deliveries consistently in `deleteEventsQuery`, schema tests, and OpenAPI `DeliveryDetailNested.status` enum.
+- **Upgraded `hookguard dev`:**
+  - Replaced `O(N)` slice-prepend history with an `O(1)` ring buffer + ID index, precompiled zero-alloc verifiers, tuned HTTP/2 keep-alive client, and added optional `--wal`, `--dedupe-window`, and `--filter-events` flags.
+
 ## [0.3.0] - 2026-12-12
 
 Flagship gateway intelligence, asymmetric cryptography, declarative GitOps, and developer-experience release.

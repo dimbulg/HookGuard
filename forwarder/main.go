@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	cryptorand "crypto/rand"
 	"database/sql"
 	"encoding/base64"
@@ -43,7 +41,7 @@ const (
 	dlqStreamName  = "events_dlq"
 	retryZSetName  = "deliveries_retry_zset"
 	// streamReadBatchSize controls the number of stream entries fetched per read.
-	streamReadBatchSize = 50
+	streamReadBatchSize = 128
 	// streamReadBlock is the block timeout for reading new stream entries.
 	streamReadBlock = 2 * time.Second
 	// streamPostPendingReadBlock is used after a pending-drain cycle so we don't
@@ -280,7 +278,7 @@ var (
 	endpointInflightSlots = map[string]*endpointInflightEntry{}
 	retryEndpointMu       sync.Mutex
 	retryEndpointSlots    = map[string]*endpointInflightEntry{}
-	endpointCacheMu       sync.Mutex
+	endpointCacheMu       sync.RWMutex
 	endpointCache         = map[string]endpointCacheEntry{}
 	endpointCacheLastGC   time.Time
 	payloadPartitionMu    sync.Mutex
@@ -288,7 +286,7 @@ var (
 	localRateMu           sync.Mutex
 	localRateWindows      = map[string]endpointRateWindow{}
 	localRateLastCleanup  int64
-	dnsValidationMu       sync.Mutex
+	dnsValidationMu       sync.RWMutex
 	dnsValidationCache    = map[string]dnsValidationCacheEntry{}
 	dnsValidationLastGC   time.Time
 	ssrfAllowlistedHosts  = map[string]struct{}{}
@@ -970,34 +968,7 @@ func isHostAllowlisted(host string) bool {
 // It also handles literal IP addresses (including all standard formats) by
 // running them through isPrivateIP when the hostname parses as a valid IP.
 func isBlockedHost(hostname string) bool {
-	hostname = strings.ToLower(strings.TrimSpace(hostname))
-	if hostname == "" {
-		return true
-	}
-	if isHostAllowlisted(hostname) {
-		return false
-	}
-	// If the hostname is a literal IP, use the comprehensive isPrivateIP check
-	// instead of string prefix checks that could miss alternate IP formats.
-	if literalIP := net.ParseIP(hostname); literalIP != nil {
-		return isPrivateIP(literalIP.String())
-	}
-	if hostname == "localhost" {
-		return true
-	}
-	if strings.HasPrefix(hostname, "10.") || strings.HasPrefix(hostname, "192.168.") {
-		return true
-	}
-	if blockedHostRegexp.MatchString(hostname) {
-		return true
-	}
-	if strings.HasPrefix(hostname, "169.254.") {
-		return true
-	}
-	if strings.HasSuffix(hostname, ".internal") || strings.HasSuffix(hostname, ".local") {
-		return true
-	}
-	return false
+	return isBlockedHostFast(hostname)
 }
 
 // isPrivateIP returns true if the given IP string falls within any private,
@@ -1005,16 +976,7 @@ func isBlockedHost(hostname string) bool {
 // protection to block DNS-rebinding attacks where a public hostname resolves
 // to an internal IP at request time.
 func isPrivateIP(ip string) bool {
-	parsed := net.ParseIP(ip)
-	if parsed == nil {
-		return false
-	}
-	for _, network := range privateIPNets {
-		if network.Contains(parsed) {
-			return true
-		}
-	}
-	return false
+	return isPrivateIPFast(ip)
 }
 
 // dnsLookupFn resolves a hostname to its IP addresses.  Tests may replace
@@ -1071,14 +1033,18 @@ func validateTargetHostnameDNS(hostname string, deliveryID string) error {
 }
 
 func getCachedDNSValidation(hostname string, now time.Time) (string, bool) {
-	dnsValidationMu.Lock()
-	defer dnsValidationMu.Unlock()
+	dnsValidationMu.RLock()
 	entry, ok := dnsValidationCache[hostname]
+	dnsValidationMu.RUnlock()
 	if !ok {
 		return "", false
 	}
 	if now.After(entry.expiresAt) {
-		delete(dnsValidationCache, hostname)
+		dnsValidationMu.Lock()
+		if cur, exists := dnsValidationCache[hostname]; exists && now.After(cur.expiresAt) {
+			delete(dnsValidationCache, hostname)
+		}
+		dnsValidationMu.Unlock()
 		return "", false
 	}
 	return entry.errMsg, true
@@ -1162,15 +1128,18 @@ func getCachedEndpoint(slug string, now time.Time) (endpointCacheEntry, bool) {
 		return endpointCacheEntry{}, false
 	}
 
-	endpointCacheMu.Lock()
-	defer endpointCacheMu.Unlock()
-
+	endpointCacheMu.RLock()
 	entry, ok := endpointCache[slug]
+	endpointCacheMu.RUnlock()
 	if !ok {
 		return endpointCacheEntry{}, false
 	}
 	if now.After(entry.expiresAt) {
-		delete(endpointCache, slug)
+		endpointCacheMu.Lock()
+		if cur, exists := endpointCache[slug]; exists && now.After(cur.expiresAt) {
+			delete(endpointCache, slug)
+		}
+		endpointCacheMu.Unlock()
 		return endpointCacheEntry{}, false
 	}
 	return entry, true
@@ -1273,7 +1242,21 @@ func loadEndpointFanoutTargets(ctx context.Context, endpointID string, primaryTa
 	}
 
 	id := strings.TrimSpace(endpointID)
-	if id == "" {
+	if id == "" || db == nil {
+		return targets
+	}
+
+	now := time.Now().UTC()
+	if cachedExtra, ok := getCachedFanoutTargets(id, now); ok {
+		if len(cachedExtra) == 0 {
+			return targets
+		}
+		primaryURL := strings.TrimSpace(primaryTargetURL)
+		for _, extra := range cachedExtra {
+			if extra.targetURL != "" && extra.targetURL != primaryURL {
+				targets = append(targets, extra)
+			}
+		}
 		return targets
 	}
 
@@ -1295,6 +1278,7 @@ func loadEndpointFanoutTargets(ctx context.Context, endpointID string, primaryTa
 	if primaryURL != "" {
 		seenURLs[primaryURL] = struct{}{}
 	}
+	var extraTargets []deliveryTarget
 
 	for rows.Next() {
 		var targetID string
@@ -1312,14 +1296,18 @@ func loadEndpointFanoutTargets(ctx context.Context, endpointID string, primaryTa
 			continue
 		}
 		seenURLs[targetURL] = struct{}{}
-		targets = append(targets, deliveryTarget{
+		item := deliveryTarget{
 			targetID:  targetID,
 			targetURL: targetURL,
 			primary:   false,
-		})
+		}
+		extraTargets = append(extraTargets, item)
+		targets = append(targets, item)
 	}
 	if err := rows.Err(); err != nil {
 		slog.Warn("Fanout targets iteration failed; using successfully scanned subset", "endpoint_id", id, "error", err)
+	} else {
+		setCachedFanoutTargets(id, extraTargets, now)
 	}
 
 	return targets
@@ -1680,8 +1668,8 @@ func initServices() {
 	} else {
 		redisOpts = &redis.Options{Addr: redisURL}
 	}
-	redisOpts.PoolSize = 20
-	redisOpts.MinIdleConns = 5
+	redisOpts.PoolSize = parsePositiveIntEnv("FORWARDER_REDIS_POOL_SIZE", 64)
+	redisOpts.MinIdleConns = min(16, redisOpts.PoolSize)
 	redisOpts.ReadTimeout = 3 * time.Second
 	redisOpts.WriteTimeout = 3 * time.Second
 
@@ -1711,9 +1699,14 @@ func initServices() {
 		os.Exit(1)
 	}
 
-	// Configure connection pool to prevent exhaustion
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(10)
+	// Configure connection pool to prevent exhaustion under high concurrency
+	dbMaxOpen := parsePositiveIntEnv("FORWARDER_DB_MAX_OPEN_CONNS", 50)
+	dbMaxIdle := parsePositiveIntEnv("FORWARDER_DB_MAX_IDLE_CONNS", 25)
+	if dbMaxIdle > dbMaxOpen {
+		dbMaxIdle = dbMaxOpen
+	}
+	db.SetMaxOpenConns(dbMaxOpen)
+	db.SetMaxIdleConns(dbMaxIdle)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
 	if err := db.Ping(); err != nil {
@@ -1732,9 +1725,12 @@ func initServices() {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	dialFn := dialer.DialContext
 	transport := &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 10,
+		MaxIdleConns:        512,
+		MaxIdleConnsPerHost: 128,
 		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
+		ReadBufferSize:      16 * 1024,
+		WriteBufferSize:     16 * 1024,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialValidatedAddress(ctx, network, addr, dialFn)
 		},
@@ -2949,16 +2945,9 @@ func decryptAndDecodeBlob(blob *encryptedBlob) (plaintext []byte, ciphertext []b
 }
 
 func decryptAESGCM(nonce, ciphertext []byte) ([]byte, error) {
-	if len(encryptionKey) == 0 {
-		return nil, errEncryptionKeyMissing
-	}
-	block, err := aes.NewCipher(encryptionKey)
+	gcm, err := getForwarderAESGCM()
 	if err != nil {
-		return nil, fmt.Errorf("init cipher: %w", err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("init gcm: %w", err)
+		return nil, err
 	}
 	if len(nonce) != gcm.NonceSize() {
 		return nil, fmt.Errorf("invalid nonce size: got %d want %d", len(nonce), gcm.NonceSize())
@@ -3076,6 +3065,8 @@ func forwardRequest(ctx context.Context, targetURL string, deliveryID string, ev
 	code := resp.StatusCode
 
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1000))
+	// Drain bounded remainder so net/http can reuse the underlying TCP/TLS keep-alive connection.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	bodyStr := string(bodyBytes)
 
 	finalStatus := "SUCCESS"
@@ -3087,6 +3078,13 @@ func forwardRequest(ctx context.Context, targetURL string, deliveryID string, ev
 }
 
 func ackMessage(msgID string) error {
+	if forwarderAckBatcher != nil {
+		return forwarderAckBatcher.Ack(msgID)
+	}
+	return ackMessageDirect(msgID)
+}
+
+func ackMessageDirect(msgID string) error {
 	if redisClient == nil {
 		return errors.New("redis client is not initialized")
 	}
@@ -5860,6 +5858,8 @@ func main() {
 	configurePeriodicJitterRNG(consumerID)
 
 	// Start background workers after consumer identity/jitter initialization.
+	startForwarderAckBatcher()
+	defer stopForwarderAckBatcher()
 	go retryWorker(ctx)
 	go queueMetricsWorker(ctx)
 	go streamTrimWorker(ctx)

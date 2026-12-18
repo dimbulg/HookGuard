@@ -7,11 +7,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/dimbulg/HookGuard/cli/internal/signing"
+	"github.com/dimbulg/HookGuard/cli/internal/wal"
 )
 
 func TestDevServer_VerifyForwardAndReplay(t *testing.T) {
@@ -150,5 +154,149 @@ func TestDevServer_PerSlugRouting(t *testing.T) {
 	}
 	if billingHits.Load() != 1 || ciHits.Load() != 1 {
 		t.Fatalf("expected 1 hit per routed service, got billing=%d ci=%d", billingHits.Load(), ciHits.Load())
+	}
+}
+
+func TestServeMode_WALRecoveryDedupeFilterAndManifest(t *testing.T) {
+	var hits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	t.Setenv("TEST_STRIPE_SECRET", "whsec_manifest_test")
+	manifestPath := filepath.Join(t.TempDir(), "hookguard.endpoints.json")
+	manifestJSON := `{
+		"version": "1",
+		"endpoints": [
+			{
+				"slug": "stripe",
+				"target_url": "` + target.URL + `",
+				"ingress_provider": "stripe",
+				"ingress_hmac_secret": "${TEST_STRIPE_SECRET}",
+				"ingress_dedupe_window_sec": 300,
+				"delivery_filter_rules": {"event_types": ["payment_intent.*"]}
+			}
+		]
+	}`
+	if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	policies, err := LoadManifestFile(manifestPath, 1)
+	if err != nil {
+		t.Fatalf("LoadManifestFile: %v", err)
+	}
+
+	walDir := t.TempDir()
+	srv, err := NewWithError(Config{
+		RoutePolicies: policies,
+		StrictRoutes:  true,
+		WALDir:        walDir,
+		WALSyncMode:   wal.SyncGroupCommit,
+		Quiet:         true,
+		Output:        io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("NewWithError: %v", err)
+	}
+
+	ingressSrv := httptest.NewServer(srv.IngressHandler())
+
+	// 1. Unknown slug returns 404 in strict serve mode
+	r404, err := http.Post(ingressSrv.URL+"/i/unknown", "application/json", bytes.NewBufferString(`{}`))
+	if err != nil {
+		t.Fatalf("unknown post: %v", err)
+	}
+	r404.Body.Close()
+	if r404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown route, got %d", r404.StatusCode)
+	}
+
+	// 2. Non-matching event type is filtered (202 accepted, zero downstream hits)
+	filteredPayload := []byte(`{"id":"evt_filt_1","type":"customer.created"}`)
+	signedFilt, err := signing.SignRequest(signing.ProviderStripe, "whsec_manifest_test", filteredPayload, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("sign filtered: %v", err)
+	}
+	reqFilt, _ := http.NewRequest(http.MethodPost, ingressSrv.URL+"/i/stripe", bytes.NewReader(signedFilt.Payload))
+	reqFilt.Header = signedFilt.Headers
+	reqFilt.Header.Set("Stripe-Event-Type", "customer.created")
+	respFilt, err := http.DefaultClient.Do(reqFilt)
+	if err != nil {
+		t.Fatalf("post filtered: %v", err)
+	}
+	respFilt.Body.Close()
+	if respFilt.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for filtered event, got %d", respFilt.StatusCode)
+	}
+
+	// 3. Matching event delivers once; exact duplicate is deduplicated at edge
+	okPayload := []byte(`{"id":"evt_pay_1","type":"payment_intent.succeeded"}`)
+	signedOK, err := signing.SignRequest(signing.ProviderStripe, "whsec_manifest_test", okPayload, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("sign ok: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequest(http.MethodPost, ingressSrv.URL+"/i/stripe", bytes.NewReader(signedOK.Payload))
+		req.Header = signedOK.Headers.Clone()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("post #%d: %v", i, err)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("post #%d expected 202, got %d", i, resp.StatusCode)
+		}
+		if i == 1 && body["deduplicated"] != true {
+			t.Fatalf("expected second identical event to return deduplicated=true, got %+v", body)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && hits.Load() < 1 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected exactly 1 downstream delivery (1 filtered, 1 deduplicated), got %d", hits.Load())
+	}
+
+	// 4. Verify Prometheus /metrics output
+	mResp, err := http.Get(ingressSrv.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	mBody, _ := io.ReadAll(mResp.Body)
+	mResp.Body.Close()
+	if !strings.Contains(string(mBody), `hookguard_standalone_wal_fsync_total`) ||
+		!strings.Contains(string(mBody), `hookguard_standalone_webhooks_total{outcome="deduplicated"} 1`) ||
+		!strings.Contains(string(mBody), `hookguard_standalone_webhooks_total{outcome="filtered"} 1`) {
+		t.Fatalf("unexpected /metrics payload:\n%s", string(mBody))
+	}
+
+	ingressSrv.Close()
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 5. Restart server on same WAL dir and verify crash-safe event recovery
+	srv2, err := NewWithError(Config{
+		RoutePolicies: policies,
+		WALDir:        walDir,
+		WALSyncMode:   wal.SyncGroupCommit,
+		Quiet:         true,
+		Output:        io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("restart NewWithError: %v", err)
+	}
+	defer srv2.Close()
+
+	recovered := srv2.SnapshotEvents()
+	if len(recovered) != 2 {
+		t.Fatalf("expected 2 WAL-persisted events recovered after restart, got %d", len(recovered))
 	}
 }

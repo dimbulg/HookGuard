@@ -18,11 +18,13 @@ import (
 	"time"
 
 	"github.com/dimbulg/HookGuard/cli/internal/api"
+	"github.com/dimbulg/HookGuard/cli/internal/bench"
 	"github.com/dimbulg/HookGuard/cli/internal/devserver"
 	"github.com/dimbulg/HookGuard/cli/internal/signing"
+	"github.com/dimbulg/HookGuard/cli/internal/wal"
 )
 
-var version = "0.3.0"
+var version = "0.4.0"
 
 type stringSliceFlag []string
 
@@ -51,6 +53,10 @@ func run(args []string) error {
 		return nil
 	case "dev":
 		return runDev(args[1:])
+	case "serve":
+		return runServe(args[1:])
+	case "bench":
+		return runBench(args[1:])
 	case "trigger":
 		return runTrigger(args[1:])
 	case "verify":
@@ -81,8 +87,10 @@ func printRootUsage() {
 Usage:
   hookguard <command> [flags]
 
-Local Developer Commands (zero Docker / Postgres / Redis required):
+Local & Single-Binary Commands (zero Docker / Postgres / Redis required):
+  serve           Run zero-infra single-binary webhook gateway with crash-safe CRC32C WAL, retries, dedupe, filters & /metrics
   dev             Start local webhook gateway, live inspector UI, multi-route forwarder & Edit-and-Replay server
+  bench           Run self-contained or live HTTP + cryptographic webhook throughput & latency benchmark
   trigger         Send a signed webhook (12 providers: stripe, github, shopify, slack, standard_webhooks, linear, discord, paddle, twitch, gitlab, sentry, generic, agent)
   verify          Verify a webhook signature locally (including Ed25519 for Discord)
 
@@ -97,6 +105,9 @@ Control-Plane Commands (uses HOOKGUARD_URL & HOOKGUARD_API_KEY):
   version         Print CLI version
 
 Quick Examples:
+  hookguard bench
+  hookguard serve --route stripe=http://localhost:4001/billing --provider stripe --secret whsec_prod --data ./hookguard-wal
+  hookguard serve --config hookguard.endpoints.json --data ./hookguard-wal
   hookguard dev --route stripe=http://localhost:4001/billing --route github=http://localhost:4002/ci
   hookguard trigger --url http://localhost:8080/i/stripe --provider stripe --secret whsec_local
   hookguard export -o hookguard.endpoints.json
@@ -143,7 +154,10 @@ func runDev(args []string) error {
 	outboundSecret := fs.String("outbound-secret", "", "Optional Standard Webhooks secret (whsec_...) to sign forwarded requests")
 	toleranceSec := fs.Int("tolerance-sec", 300, "Timestamp replay tolerance in seconds")
 	maxRetries := fs.Int("max-retries", 2, "Automatic retry attempts for failed local forwards")
+	dedupeWindowSec := fs.Int("dedupe-window", 0, "Optional edge deduplication window in seconds")
+	filterEvents := fs.String("filter-events", "", "Optional comma-separated allowed event_type wildcards (e.g. payment_intent.*)")
 	storePath := fs.String("store", "", "Optional JSONL file path to persist captured webhooks")
+	walDir := fs.String("wal", "", "Optional directory for crash-safe CRC32C WAL persistence")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -177,19 +191,36 @@ func runDev(args []string) error {
 		}
 	}
 
-	srv := devserver.New(devserver.Config{
-		IngressPort:    *port,
-		UIPort:         *uiPort,
-		ForwardURLs:    forwardURLs,
-		Routes:         routes,
-		Provider:       normProvider,
-		IngressSecret:  *secret,
-		OutboundSecret: *outboundSecret,
-		Tolerance:      time.Duration(*toleranceSec) * time.Second,
-		MaxRetries:     *maxRetries,
-		StorePath:      *storePath,
-		Output:         os.Stdout,
+	var filterPatterns []string
+	if strings.TrimSpace(*filterEvents) != "" {
+		for _, p := range strings.Split(*filterEvents, ",") {
+			if t := strings.TrimSpace(p); t != "" {
+				filterPatterns = append(filterPatterns, t)
+			}
+		}
+	}
+
+	srv, err := devserver.NewWithError(devserver.Config{
+		IngressPort:      *port,
+		UIPort:           *uiPort,
+		ForwardURLs:      forwardURLs,
+		Routes:           routes,
+		Provider:         normProvider,
+		IngressSecret:    *secret,
+		OutboundSecret:   *outboundSecret,
+		Tolerance:        time.Duration(*toleranceSec) * time.Second,
+		MaxRetries:       *maxRetries,
+		DedupeWindowSec:  *dedupeWindowSec,
+		FilterEventTypes: filterPatterns,
+		StorePath:        *storePath,
+		WALDir:           *walDir,
+		WALSyncMode:      wal.SyncGroupCommit,
+		Output:           os.Stdout,
 	})
+	if err != nil {
+		return err
+	}
+	defer srv.Close()
 
 	ingressHTTP := &http.Server{
 		Addr:              fmt.Sprintf(":%d", *port),
@@ -254,8 +285,203 @@ func runDev(args []string) error {
 		defer cancel()
 		_ = ingressHTTP.Shutdown(ctx)
 		_ = uiHTTP.Shutdown(ctx)
+		_ = srv.Close()
 		return nil
 	}
+}
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	configPath := fs.String("config", "", "Path to HookGuard GitOps JSON manifest (same format as `hookguard export`, expands ${ENV_VAR})")
+	dataDir := fs.String("data", "./hookguard-wal", "Directory for crash-safe hardware-CRC32C WAL segments")
+	syncModeStr := fs.String("sync", "group-commit", "WAL durability mode: group-commit (fsync before 202) | async | none")
+	port := fs.Int("port", 8080, "Ingress HTTP port")
+	uiPort := fs.Int("ui-port", 4040, "Embedded Inspector UI & Prometheus /metrics port")
+	noUI := fs.Bool("no-ui", false, "Disable embedded Inspector UI server (headless sidecar mode)")
+	quiet := fs.Bool("quiet", false, "Disable per-request access logs for peak throughput")
+	workers := fs.Int("workers", 64, "Concurrent outbound delivery workers")
+	forward := fs.String("forward", "", "Comma-separated default target URL(s)")
+	var routeFlags stringSliceFlag
+	fs.Var(&routeFlags, "route", "Per-slug route mapping <slug>=<target_url> (repeatable)")
+	provider := fs.String("provider", "generic", "Default inbound signature verifier (12 built-in providers)")
+	secret := fs.String("secret", "", "Default inbound signing secret")
+	outboundSecret := fs.String("outbound-secret", "", "Optional Standard Webhooks v1 outbound secret (whsec_...)")
+	toleranceSec := fs.Int("tolerance-sec", 300, "Timestamp replay tolerance in seconds")
+	maxRetries := fs.Int("max-retries", 5, "Automatic exponential backoff retry attempts")
+	dedupeWindowSec := fs.Int("dedupe-window", 300, "Default edge deduplication window in seconds (0 disables)")
+	filterEvents := fs.String("filter-events", "", "Optional comma-separated allowed event_type wildcards")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	syncMode, err := devserver.ParseSyncMode(*syncModeStr)
+	if err != nil {
+		return err
+	}
+	normProvider := signing.NormalizeProvider(*provider)
+	if normProvider == "" {
+		return fmt.Errorf("unsupported provider %q", *provider)
+	}
+
+	var forwardURLs []string
+	if strings.TrimSpace(*forward) != "" {
+		for _, part := range strings.Split(*forward, ",") {
+			if t := strings.TrimSpace(part); t != "" {
+				forwardURLs = append(forwardURLs, t)
+			}
+		}
+	}
+
+	routes := map[string][]string{}
+	for _, rawRoute := range routeFlags {
+		parts := strings.SplitN(strings.TrimSpace(rawRoute), "=", 2)
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return fmt.Errorf("invalid --route %q (expected <slug>=<target_url>)", rawRoute)
+		}
+		slugKey := strings.TrimSpace(parts[0])
+		for _, target := range strings.Split(parts[1], ",") {
+			if t := strings.TrimSpace(target); t != "" {
+				routes[slugKey] = append(routes[slugKey], t)
+			}
+		}
+	}
+
+	var filterPatterns []string
+	if strings.TrimSpace(*filterEvents) != "" {
+		for _, p := range strings.Split(*filterEvents, ",") {
+			if t := strings.TrimSpace(p); t != "" {
+				filterPatterns = append(filterPatterns, t)
+			}
+		}
+	}
+
+	var routePolicies map[string]devserver.RoutePolicy
+	strictRoutes := false
+	if strings.TrimSpace(*configPath) != "" {
+		loaded, loadErr := devserver.LoadManifestFile(*configPath, *maxRetries)
+		if loadErr != nil {
+			return loadErr
+		}
+		routePolicies = loaded
+		strictRoutes = true
+	}
+
+	srv, err := devserver.NewWithError(devserver.Config{
+		IngressPort:      *port,
+		UIPort:           *uiPort,
+		ForwardURLs:      forwardURLs,
+		Routes:           routes,
+		RoutePolicies:    routePolicies,
+		StrictRoutes:     strictRoutes,
+		Provider:         normProvider,
+		IngressSecret:    *secret,
+		OutboundSecret:   *outboundSecret,
+		Tolerance:        time.Duration(*toleranceSec) * time.Second,
+		MaxRetries:       *maxRetries,
+		DedupeWindowSec:  *dedupeWindowSec,
+		FilterEventTypes: filterPatterns,
+		WALDir:           *dataDir,
+		WALSyncMode:      syncMode,
+		WorkerCount:      *workers,
+		Quiet:            *quiet,
+		ModeLabel:        "standalone-wal",
+		Output:           os.Stdout,
+	})
+	if err != nil {
+		return err
+	}
+	defer srv.Close()
+
+	ingressHTTP := &http.Server{
+		Addr:              fmt.Sprintf(":%d", *port),
+		Handler:           srv.IngressHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+	var uiHTTP *http.Server
+	if !*noUI {
+		uiHTTP = &http.Server{
+			Addr:              fmt.Sprintf(":%d", *uiPort),
+			Handler:           srv.UIHandler(),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
+
+	fmt.Printf("\n  \x1b[32;1mHookGuard Standalone Gateway\x1b[0m (v%s · single-binary · zero Postgres/Redis)\n\n", version)
+	fmt.Printf("  Ingress URL   : http://localhost:%d/i/<slug>\n", *port)
+	if uiHTTP != nil {
+		fmt.Printf("  Inspector UI  : http://localhost:%d\n", *uiPort)
+		fmt.Printf("  Metrics       : http://localhost:%d/metrics\n", *uiPort)
+	} else {
+		fmt.Printf("  Metrics       : http://localhost:%d/metrics\n", *port)
+	}
+	fmt.Printf("  WAL Storage   : %s (sync=%s, hardware CRC32C)\n", *dataDir, *syncModeStr)
+	if st, ok := srv.WALStats(); ok && (st.RecoveredRecords > 0 || st.TruncatedTailBytes > 0) {
+		fmt.Printf("  WAL Recovery  : recovered=%d records, healed_tail=%d bytes\n", st.RecoveredRecords, st.TruncatedTailBytes)
+	}
+	if len(routePolicies) > 0 {
+		fmt.Printf("  GitOps Config : %s (%d endpoints loaded)\n", *configPath, len(routePolicies))
+	}
+	fmt.Printf("  Workers       : %d outbound delivery workers (max_retries=%d)\n\n", *workers, *maxRetries)
+
+	errCh := make(chan error, 2)
+	go func() {
+		if err := ingressHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("ingress server: %w", err)
+		}
+	}()
+	if uiHTTP != nil {
+		go func() {
+			if err := uiHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("ui server: %w", err)
+			}
+		}()
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-sigCh:
+		fmt.Println("\nGracefully shutting down HookGuard standalone gateway...")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = ingressHTTP.Shutdown(ctx)
+		if uiHTTP != nil {
+			_ = uiHTTP.Shutdown(ctx)
+		}
+		return srv.Close()
+	}
+}
+
+func runBench(args []string) error {
+	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
+	targetURL := fs.String("url", "", "Optional live target URL (omit to benchmark HookGuard's built-in engine locally)")
+	mode := fs.String("mode", "all", "Self-contained mode: all (memory + wal-sync) | memory | wal-sync | wal-async")
+	provider := fs.String("provider", "stripe", "Webhook signature provider (stripe|standard_webhooks|github|discord|paddle|...)")
+	secret := fs.String("secret", "", "Signing secret (auto-generated for self-contained benchmarks)")
+	concurrency := fs.Int("concurrency", 0, "Concurrent HTTP keep-alive workers (default: min(128, NumCPU*8))")
+	duration := fs.Duration("duration", 3*time.Second, "Duration per benchmark scenario (e.g. 3s, 10s)")
+	payloadBytes := fs.Int("payload-bytes", 512, "Approximate JSON webhook payload size in bytes")
+	jsonOut := fs.Bool("json", false, "Emit machine-readable JSON report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	_, err := bench.Run(context.Background(), bench.Options{
+		TargetURL:    *targetURL,
+		Mode:         *mode,
+		Provider:     *provider,
+		Secret:       *secret,
+		Concurrency:  *concurrency,
+		Duration:     *duration,
+		PayloadBytes: *payloadBytes,
+		JSONOutput:   *jsonOut,
+		Output:       os.Stdout,
+	})
+	return err
 }
 
 func runTrigger(args []string) error {

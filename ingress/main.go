@@ -1,9 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
+	"crypto/ed25519"
 	"crypto/hmac"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"io"
 	"log/slog"
 	"math"
 	mathrand "math/rand"
@@ -139,6 +138,10 @@ type ingressEndpointPolicy struct {
 	hmacSecret            string
 	hmacSecrets           []string
 	signatureHeader       string
+	canonicalSigHeader    string
+	preparedSecrets       [][]byte
+	preparedEd25519       []ed25519.PublicKey
+	preparedGitLabDigests [][32]byte
 	ipAllowlist           []*net.IPNet
 	contentTypeAllowlist  []string
 	methodAllowlist       []string
@@ -182,7 +185,7 @@ var (
 	endpointPolicyTTL     = endpointPolicyCacheTTLDefault
 	endpointPolicyMaxEnt  = endpointPolicyCacheMaxEntriesDefault
 	endpointPolicyFailOp  bool
-	endpointPolicyCacheMu sync.Mutex
+	endpointPolicyCacheMu sync.RWMutex
 	endpointPolicyCache   = map[string]endpointPolicyCacheEntry{}
 	endpointPolicyLastGC  time.Time
 	endpointPolicyRateMu  sync.Mutex
@@ -190,6 +193,7 @@ var (
 	endpointPolicyRateGC  int64
 	endpointPolicyRateMax = endpointPolicyCacheMaxEntriesDefault
 	endpointLookupTimeout = endpointPolicyLookupTimeoutDef
+	ingressAccessLog      = true
 	recoveryEnabled       = true
 	recoveryInterval      = recoveryIntervalDefault
 	recoveryMinAge        = recoveryMinAgeDefault
@@ -400,6 +404,46 @@ var (
 // slugRegex validates that slugs contain only safe alphanumeric characters.
 var slugRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,32}$`)
 
+// isValidSlug matches slugRegex using a zero-allocation ASCII loop.
+func isValidSlug(slug string) bool {
+	n := len(slug)
+	if n == 0 || n > 32 {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		c := slug[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func extractIngressSlug(urlPath string) (string, bool) {
+	if !strings.HasPrefix(urlPath, "/i/") {
+		return "", false
+	}
+	rest := urlPath[3:]
+	if rest == "" {
+		return "", false
+	}
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		return rest[:slash], true
+	}
+	return rest, true
+}
+
+var bodyBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 8192))
+	},
+}
+
+func init() {
+	uuid.EnableRandPool()
+}
+
 // hopByHopHeaders are headers that should not be forwarded downstream.
 var hopByHopHeaders = map[string]bool{
 	"Connection":          true,
@@ -485,6 +529,9 @@ func initObservability() {
 		recoveryScannedTotal,
 		recoveryEnqueuedTotal,
 		recoveryErrorsTotal,
+		batchCommitsTotal,
+		batchSizeHistogram,
+		batchFlushDurationSeconds,
 	)
 	streamBacklogGuardSheddingModeGauge.Set(0)
 }
@@ -863,26 +910,7 @@ func parseBoolEnv(name string, fallback bool) bool {
 }
 
 func encryptToBlob(plaintext []byte) (*encryptedBlob, error) {
-	if len(encryptionKey) == 0 {
-		return nil, errors.New("encryption key is not configured")
-	}
-	block, err := aes.NewCipher(encryptionKey)
-	if err != nil {
-		return nil, fmt.Errorf("init cipher: %w", err)
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("init gcm: %w", err)
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(cryptorand.Reader, nonce); err != nil {
-		return nil, fmt.Errorf("generate nonce: %w", err)
-	}
-	ciphertext := gcm.Seal(nil, nonce, plaintext, nil)
-	return &encryptedBlob{
-		Nonce:      base64.StdEncoding.EncodeToString(nonce),
-		Ciphertext: base64.StdEncoding.EncodeToString(ciphertext),
-	}, nil
+	return encryptToBlobFast(plaintext)
 }
 
 func decryptEndpointHMACSecret(ciphertextWithTag []byte, nonce []byte, version string) (string, error) {
@@ -901,11 +929,7 @@ func decryptEndpointHMACSecret(ciphertextWithTag []byte, nonce []byte, version s
 	if len(encryptionKey) == 0 {
 		return "", errors.New("HOOKGUARD_ENCRYPTION_KEY is required to decrypt ingress_hmac_secret")
 	}
-	block, err := aes.NewCipher(encryptionKey)
-	if err != nil {
-		return "", fmt.Errorf("init cipher for ingress_hmac_secret: %w", err)
-	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := getCachedAESGCM()
 	if err != nil {
 		return "", fmt.Errorf("init gcm for ingress_hmac_secret: %w", err)
 	}
@@ -1034,15 +1058,18 @@ func getCachedIngressPolicy(slug string, now time.Time) (ingressEndpointPolicy, 
 	if endpointPolicyTTL <= 0 || endpointPolicyMaxEnt <= 0 || slug == "" {
 		return ingressEndpointPolicy{}, false, false
 	}
-	endpointPolicyCacheMu.Lock()
-	defer endpointPolicyCacheMu.Unlock()
-
+	endpointPolicyCacheMu.RLock()
 	entry, ok := endpointPolicyCache[slug]
+	endpointPolicyCacheMu.RUnlock()
 	if !ok {
 		return ingressEndpointPolicy{}, false, false
 	}
 	if now.After(entry.expiresAt) {
-		delete(endpointPolicyCache, slug)
+		endpointPolicyCacheMu.Lock()
+		if cur, exists := endpointPolicyCache[slug]; exists && now.After(cur.expiresAt) {
+			delete(endpointPolicyCache, slug)
+		}
+		endpointPolicyCacheMu.Unlock()
 		return ingressEndpointPolicy{}, false, false
 	}
 	return entry.policy, entry.found, true
@@ -1093,6 +1120,17 @@ func resolveIngressEndpointPolicy(ctx context.Context, slug string) (ingressEndp
 		endpointPolicyCacheHitsTotal.Inc()
 		return cached, found, nil
 	}
+	return ingressPolicyFlight.Do(slug, func() (ingressEndpointPolicy, bool, error) {
+		nowInner := time.Now().UTC()
+		if cached, found, ok := getCachedIngressPolicy(slug, nowInner); ok {
+			endpointPolicyCacheHitsTotal.Inc()
+			return cached, found, nil
+		}
+		return loadIngressEndpointPolicyFromDB(ctx, slug, nowInner)
+	})
+}
+
+func loadIngressEndpointPolicyFromDB(ctx context.Context, slug string, now time.Time) (ingressEndpointPolicy, bool, error) {
 	endpointPolicyCacheMissesTotal.Inc()
 
 	lookupTimeout := endpointLookupTimeout
@@ -1241,6 +1279,7 @@ func resolveIngressEndpointPolicy(ctx context.Context, slug string) (ingressEndp
 	if policy.rateLimitRPS < 0 {
 		policy.rateLimitRPS = 0
 	}
+	prepareIngressPolicy(&policy)
 	setCachedIngressPolicy(slug, policy, true, now)
 	return policy, true, nil
 }
@@ -1434,8 +1473,13 @@ func initDatabase() {
 		slog.Error("Failed to initialize Postgres client for ingress endpoint policy checks", "error", err)
 		os.Exit(1)
 	}
-	client.SetMaxOpenConns(20)
-	client.SetMaxIdleConns(5)
+	dbMaxOpen := parsePositiveIntEnv("INGRESS_DB_MAX_OPEN_CONNS", 50)
+	dbMaxIdle := parsePositiveIntEnv("INGRESS_DB_MAX_IDLE_CONNS", 25)
+	if dbMaxIdle > dbMaxOpen {
+		dbMaxIdle = dbMaxOpen
+	}
+	client.SetMaxOpenConns(dbMaxOpen)
+	client.SetMaxIdleConns(dbMaxIdle)
 	client.SetConnMaxIdleTime(5 * time.Minute)
 	client.SetConnMaxLifetime(30 * time.Minute)
 	dbClient = client
@@ -1468,10 +1512,12 @@ func initRedis() {
 	} else {
 		opts = &redis.Options{Addr: redisURL}
 	}
-	opts.PoolSize = 50
-	opts.MinIdleConns = 10
+	redisPoolSize := parsePositiveIntEnv("INGRESS_REDIS_POOL_SIZE", 100)
+	opts.PoolSize = redisPoolSize
+	opts.MinIdleConns = min(20, redisPoolSize)
 	opts.ReadTimeout = 3 * time.Second
 	opts.WriteTimeout = 3 * time.Second
+	ingressAccessLog = parseBoolEnv("INGRESS_ACCESS_LOG", true)
 
 	redisClient = redis.NewClient(opts)
 
@@ -1752,6 +1798,15 @@ func enqueueEvent(ctx context.Context, eventJSON []byte) error {
 		return errors.New("redis client is not initialized")
 	}
 
+	if redisWaitReplicas <= 0 {
+		return redisClient.XAdd(ctx, &redis.XAddArgs{
+			Stream: ingressStreamName,
+			Values: map[string]interface{}{
+				"payload": eventJSON,
+			},
+		}).Err()
+	}
+
 	conn := redisClient.Conn()
 	defer conn.Close()
 
@@ -1762,10 +1817,6 @@ func enqueueEvent(ctx context.Context, eventJSON []byte) error {
 		},
 	}).Err(); err != nil {
 		return err
-	}
-
-	if redisWaitReplicas <= 0 {
-		return nil
 	}
 
 	ackedReplicas, err := conn.Wait(ctx, redisWaitReplicas, redisWaitTimeout).Result()
@@ -2261,19 +2312,39 @@ func rejectIfStreamBacklogExceeded(w http.ResponseWriter, slug string) bool {
 	return true
 }
 
+func writeAcceptedJSON(w http.ResponseWriter, deliveryID string) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	var stack [96]byte
+	buf := append(stack[:0], `{"delivery_id":"`...)
+	buf = append(buf, deliveryID...)
+	buf = append(buf, "\"}\n"...)
+	_, err := w.Write(buf)
+	return err
+}
+
+func writeDeduplicatedJSON(w http.ResponseWriter, existingID string) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	var stack [128]byte
+	buf := append(stack[:0], `{"delivery_id":"`...)
+	buf = append(buf, existingID...)
+	buf = append(buf, `","deduplicated":true}`+"\n"...)
+	_, err := w.Write(buf)
+	return err
+}
+
 // handleIngress captures incoming webhook requests and queues them in Redis.
 func handleIngress(w http.ResponseWriter, r *http.Request) {
 	// Extract slug from path "/i/{slug}"
-	path := strings.TrimPrefix(r.URL.Path, "/i/")
-	if path == "" || path == r.URL.Path {
+	slug, ok := extractIngressSlug(r.URL.Path)
+	if !ok {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
-	slugParts := strings.Split(path, "/")
-	slug := slugParts[0]
 
 	// Validate slug format to prevent abuse
-	if !slugRegex.MatchString(slug) {
+	if !isValidSlug(slug) {
 		webhooksReceived.WithLabelValues("rejected_invalid_slug").Inc()
 		http.Error(w, "Invalid endpoint slug", http.StatusBadRequest)
 		return
@@ -2342,11 +2413,20 @@ func handleIngress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 1. Validate payload size.
-	r.Body = http.MaxBytesReader(w, r.Body, effectivePayloadLimit(policy))
+	// 1. Validate payload size and read body into a pooled buffer.
+	payloadLimit := effectivePayloadLimit(policy)
+	r.Body = http.MaxBytesReader(w, r.Body, payloadLimit)
 
-	bodyData, err := io.ReadAll(r.Body)
+	readBuf := bodyBufPool.Get().(*bytes.Buffer)
+	readBuf.Reset()
+	if r.ContentLength > 0 && r.ContentLength <= payloadLimit && r.ContentLength <= 256*1024 {
+		readBuf.Grow(int(r.ContentLength))
+	}
+	_, err = readBuf.ReadFrom(r.Body)
 	if err != nil {
+		if readBuf.Cap() <= 256*1024 {
+			bodyBufPool.Put(readBuf)
+		}
 		// Use errors.As for reliable MaxBytesError detection across Go versions
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
@@ -2359,6 +2439,14 @@ func handleIngress(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
+	bodyData := readBuf.Bytes()
+	returnBodyBuf := func() {
+		if readBuf != nil && readBuf.Cap() <= 256*1024 {
+			bodyBufPool.Put(readBuf)
+			readBuf = nil
+		}
+	}
+	defer returnBodyBuf()
 
 	payloadSize := int64(len(bodyData))
 
@@ -2388,13 +2476,10 @@ func handleIngress(w http.ResponseWriter, r *http.Request) {
 			} else if dupFound && existingID != "" {
 				webhooksReceived.WithLabelValues("deduplicated").Inc()
 				webhooksDeduplicatedTotal.Inc()
-				slog.Info("Webhook deduplicated at edge", "delivery_id", existingID, "slug", slug, "idempotency_key", idempotencyKey)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusAccepted)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"delivery_id":  existingID,
-					"deduplicated": true,
-				})
+				if ingressAccessLog {
+					slog.Info("Webhook deduplicated at edge", "delivery_id", existingID, "slug", slug, "idempotency_key", idempotencyKey)
+				}
+				_ = writeDeduplicatedJSON(w, existingID)
 				return
 			}
 		}
@@ -2404,12 +2489,62 @@ func handleIngress(w http.ResponseWriter, r *http.Request) {
 	deliveryID := uuid.New().String()
 
 	// Capture original headers, filtering out hop-by-hop headers
-	headers := make(map[string][]string)
+	headers := make(map[string][]string, len(r.Header))
 	for k, v := range r.Header {
 		if hopByHopHeaders[k] {
 			continue
 		}
 		headers[k] = v
+	}
+
+	// Fast durable group-commit path (when batcher is active in production).
+	// Encrypts directly into raw bytes (zero base64 decode round-trip),
+	// batches PostgreSQL UNNEST INSERT + Redis pipelined XADD, and strictly
+	// awaits durability BEFORE returning 202 Accepted.
+	if ingressBatcher != nil && dbClient != nil && strings.TrimSpace(policy.endpointID) != "" {
+		item, buildErr := buildDurableBatchItem(
+			policy.endpointID,
+			deliveryID,
+			slug,
+			r.Method,
+			headers,
+			r.URL.Query(),
+			bodyData,
+			payloadSize,
+			idempotencyKey,
+			policy.dedupeWindowSec,
+			nowUTC,
+		)
+		if buildErr != nil {
+			slog.Error("Failed to prepare durable batch item", "delivery_id", deliveryID, "error", buildErr)
+			webhooksReceived.WithLabelValues("error").Inc()
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+		if submitErr := ingressBatcher.Submit(r.Context(), item); submitErr != nil {
+			slog.Error("Failed durable group-commit ingest", "delivery_id", deliveryID, "slug", slug, "error", submitErr)
+			webhooksReceived.WithLabelValues("error").Inc()
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		webhooksReceived.WithLabelValues("accepted").Inc()
+		webhookPayloadBytes.Observe(float64(payloadSize))
+		if ingressAccessLog {
+			slog.Info("Webhook accepted", "delivery_id", deliveryID, "slug", slug, "payload_bytes", payloadSize)
+		}
+		if err := writeAcceptedJSON(w, deliveryID); err != nil {
+			slog.Error("Failed to write response", "delivery_id", deliveryID, "error", err)
+		}
+		return
+	}
+
+	// Detach body bytes from pooled read buffer when storing plaintext in EventPayload.
+	var payloadCopy []byte
+	if len(encryptionKey) == 0 && len(bodyData) > 0 {
+		payloadCopy = make([]byte, len(bodyData))
+		copy(payloadCopy, bodyData)
+	} else {
+		payloadCopy = bodyData
 	}
 
 	event := EventPayload{
@@ -2419,7 +2554,7 @@ func handleIngress(w http.ResponseWriter, r *http.Request) {
 		HTTPMethod:     r.Method,
 		Headers:        headers,
 		QueryParams:    r.URL.Query(),
-		Payload:        bodyData,
+		Payload:        payloadCopy,
 		PayloadSize:    payloadSize,
 		ReceivedAt:     nowUTC,
 	}
@@ -2508,13 +2643,12 @@ func handleIngress(w http.ResponseWriter, r *http.Request) {
 
 	webhooksReceived.WithLabelValues("accepted").Inc()
 	webhookPayloadBytes.Observe(float64(payloadSize))
-	slog.Info("Webhook accepted", "delivery_id", deliveryID, "slug", slug, "payload_bytes", payloadSize)
+	if ingressAccessLog {
+		slog.Info("Webhook accepted", "delivery_id", deliveryID, "slug", slug, "payload_bytes", payloadSize)
+	}
 
 	// 3. Respond immediately with 202 Accepted
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusAccepted)
-	response := map[string]string{"delivery_id": deliveryID}
-	if err := json.NewEncoder(w).Encode(response); err != nil {
+	if err := writeAcceptedJSON(w, deliveryID); err != nil {
 		slog.Error("Failed to write response", "delivery_id", deliveryID, "error", err)
 	}
 }
@@ -2573,19 +2707,23 @@ func allowLocalRateLimit(slug string, clientIP string, currentSecond int64) bool
 		return true
 	}
 
-	keys := make([]string, 0, 2)
 	slugKey := ""
 	ipKey := ""
+	newKeys := 0
 	if slugEnabled {
 		slugKey = "slug:" + slug
-		keys = append(keys, slugKey)
+		if _, ok := localRateWindows[slugKey]; !ok {
+			newKeys++
+		}
 	}
 	if ipEnabled {
 		ipKey = "ip:" + clientIP
-		keys = append(keys, ipKey)
+		if _, ok := localRateWindows[ipKey]; !ok {
+			newKeys++
+		}
 	}
 
-	if !canAllocateLocalRateKeys(keys...) {
+	if localRateMaxEntries > 0 && len(localRateWindows)+newKeys > localRateMaxEntries {
 		rateLimiterLocalOverflowTotal.Inc()
 		return false
 	}
@@ -2677,13 +2815,12 @@ func runRedisRateLimitCounters(ctx context.Context, slugKey, ipKey string) (int6
 // Set either limit to 0 to disable that check.
 func rateLimitMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		path := strings.TrimPrefix(r.URL.Path, "/i/")
-		if path == "" || path == r.URL.Path {
+		slug, ok := extractIngressSlug(r.URL.Path)
+		if !ok {
 			next(w, r)
 			return
 		}
-		slug := strings.Split(path, "/")[0]
-		if !slugRegex.MatchString(slug) {
+		if !isValidSlug(slug) {
 			// Invalid slugs are rejected by handleIngress; skip rate-limit key
 			// mutation to avoid high-cardinality abuse on limiter storage.
 			next(w, r)
@@ -2754,6 +2891,7 @@ func main() {
 	runCtx, runCancel := context.WithCancel(context.Background())
 	defer runCancel()
 	ingressQueueBaseCtx = runCtx
+	startIngressBatcher()
 	startStreamBacklogPoller(runCtx)
 	startIngressRecoveryWorker(runCtx)
 
@@ -2810,6 +2948,9 @@ func main() {
 		defer cancel()
 		if err := server.Shutdown(ctx); err != nil {
 			slog.Error("Server shutdown error", "error", err)
+		}
+		if ingressBatcher != nil {
+			ingressBatcher.Close()
 		}
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()

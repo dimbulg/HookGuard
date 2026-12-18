@@ -2,13 +2,8 @@ package main
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/hmac"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -25,18 +20,18 @@ type outboundSigningCacheEntry struct {
 }
 
 var (
-	outboundSigningCacheMu     sync.Mutex
+	outboundSigningCacheMu     sync.RWMutex
 	outboundSigningCache       = map[string]outboundSigningCacheEntry{}
 	outboundSigningCacheLastGC time.Time
 )
 
 func decodeStandardWebhookSigningKey(secret string) ([]byte, error) {
-	trimmed := strings.TrimSpace(secret)
+	trimmed := trimASCIISpaceFwd(secret)
 	if trimmed == "" {
 		return nil, errors.New("empty outbound signing secret")
 	}
 	if strings.HasPrefix(trimmed, "whsec_") {
-		encoded := strings.TrimPrefix(trimmed, "whsec_")
+		encoded := trimmed[len("whsec_"):]
 		decoded, err := base64.StdEncoding.DecodeString(encoded)
 		if err != nil {
 			decoded, err = base64.RawStdEncoding.DecodeString(encoded)
@@ -68,11 +63,7 @@ func decryptOutboundSigningSecret(ciphertextWithTag []byte, nonce []byte, versio
 	if len(ciphertextWithTag) < aesGCMTagSize {
 		return "", errors.New("invalid outbound secret ciphertext length")
 	}
-	block, err := aes.NewCipher(encryptionKey)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := getForwarderAESGCM()
 	if err != nil {
 		return "", err
 	}
@@ -91,15 +82,12 @@ func loadOutboundSigningKey(ctx context.Context, endpointID string) string {
 
 	now := time.Now().UTC()
 	if endpointCacheTTL > 0 && endpointCacheMaxEntries > 0 {
-		outboundSigningCacheMu.Lock()
-		if cached, ok := outboundSigningCache[id]; ok {
-			if now.Before(cached.expiresAt) {
-				outboundSigningCacheMu.Unlock()
-				return cached.secret
-			}
-			delete(outboundSigningCache, id)
+		outboundSigningCacheMu.RLock()
+		cached, ok := outboundSigningCache[id]
+		outboundSigningCacheMu.RUnlock()
+		if ok && now.Before(cached.expiresAt) {
+			return cached.secret
 		}
-		outboundSigningCacheMu.Unlock()
 	}
 
 	var encrypted []byte
@@ -152,51 +140,34 @@ func loadOutboundSigningKey(ctx context.Context, endpointID string) string {
 // (`v1,<base64(HMAC-SHA256(key, "<id>.<timestamp>.<payload>"))>`) and a
 // convenience hex SHA-256 HMAC over the raw payload.
 func signStandardWebhook(secret string, webhookID string, timestampUnix int64, payload []byte) (standardSig string, hexSig string, err error) {
-	key, err := decodeStandardWebhookSigningKey(secret)
-	if err != nil {
-		return "", "", err
-	}
-	tsStr := strconv.FormatInt(timestampUnix, 10)
-	signedContent := make([]byte, 0, len(webhookID)+1+len(tsStr)+1+len(payload))
-	signedContent = append(signedContent, webhookID...)
-	signedContent = append(signedContent, '.')
-	signedContent = append(signedContent, tsStr...)
-	signedContent = append(signedContent, '.')
-	signedContent = append(signedContent, payload...)
-
-	mac := hmac.New(sha256.New, key)
-	mac.Write(signedContent)
-	standardSig = "v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
-
-	rawMac := hmac.New(sha256.New, key)
-	rawMac.Write(payload)
-	hexSig = "sha256=" + hex.EncodeToString(rawMac.Sum(nil))
-
-	return standardSig, hexSig, nil
+	var tsBuf [24]byte
+	tsStr := string(strconv.AppendInt(tsBuf[:0], timestampUnix, 10))
+	return signStandardWebhookFast(secret, webhookID, tsStr, payload)
 }
 
 // applyOutboundSigningHeaders attaches Standard Webhooks v1.0 headers
 // (webhook-id, webhook-timestamp, webhook-signature) and X-HookGuard-Signature-256
 // onto outbound requests when an endpoint signing secret is configured.
 func applyOutboundSigningHeaders(req *http.Request, deliveryID string, eventID string, payload []byte, secret string, now time.Time) {
-	if strings.TrimSpace(eventID) != "" {
-		req.Header.Set("X-HookGuard-Event", eventID)
+	if trimmedEventID := trimASCIISpaceFwd(eventID); trimmedEventID != "" {
+		req.Header["X-Hookguard-Event"] = []string{trimmedEventID}
 	}
-	trimmedSecret := strings.TrimSpace(secret)
+	trimmedSecret := trimASCIISpaceFwd(secret)
 	if trimmedSecret == "" {
 		return
 	}
 
-	msgID := "msg_" + strings.TrimSpace(deliveryID)
+	msgID := "msg_" + trimASCIISpaceFwd(deliveryID)
 	ts := now.UTC().Unix()
-	standardSig, hexSig, err := signStandardWebhook(trimmedSecret, msgID, ts, payload)
+	tsStr := strconv.FormatInt(ts, 10)
+	standardSig, hexSig, err := signStandardWebhookFast(trimmedSecret, msgID, tsStr, payload)
 	if err != nil {
 		slog.Warn("Skipping outbound Standard Webhooks signature due to invalid key", "delivery_id", deliveryID, "error", err)
 		return
 	}
 
-	req.Header.Set("webhook-id", msgID)
-	req.Header.Set("webhook-timestamp", strconv.FormatInt(ts, 10))
-	req.Header.Set("webhook-signature", standardSig)
-	req.Header.Set("X-HookGuard-Signature-256", hexSig)
+	req.Header["Webhook-Id"] = []string{msgID}
+	req.Header["Webhook-Timestamp"] = []string{tsStr}
+	req.Header["Webhook-Signature"] = []string{standardSig}
+	req.Header["X-Hookguard-Signature-256"] = []string{hexSig}
 }

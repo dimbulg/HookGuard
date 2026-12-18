@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -37,7 +39,40 @@ type signatureCheckResult struct {
 	Message string
 }
 
+var ed25519MsgPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 4096)
+		return &b
+	},
+}
+
 func normalizeIngressProvider(raw string) string {
+	switch raw {
+	case "", providerGeneric:
+		return providerGeneric
+	case providerStripe:
+		return providerStripe
+	case providerGitHub:
+		return providerGitHub
+	case providerShopify:
+		return providerShopify
+	case providerSlack:
+		return providerSlack
+	case providerStandardWebhooks:
+		return providerStandardWebhooks
+	case providerLinear:
+		return providerLinear
+	case providerDiscord:
+		return providerDiscord
+	case providerPaddle:
+		return providerPaddle
+	case providerTwitch:
+		return providerTwitch
+	case providerGitLab:
+		return providerGitLab
+	case providerSentry:
+		return providerSentry
+	}
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", providerGeneric:
 		return providerGeneric
@@ -97,6 +132,28 @@ func defaultSignatureHeaderForProvider(provider string) string {
 	}
 }
 
+// getHeaderCanonical reads an already-canonicalized header key directly from
+// http.Header without calling textproto.CanonicalMIMEHeaderKey on every lookup.
+func getHeaderCanonical(headers http.Header, canonicalKey string) string {
+	if headers == nil {
+		return ""
+	}
+	if vals := headers[canonicalKey]; len(vals) > 0 {
+		return vals[0]
+	}
+	return ""
+}
+
+func getHeaderFast(headers http.Header, rawOrCanonical string) string {
+	if headers == nil || rawOrCanonical == "" {
+		return ""
+	}
+	if vals := headers[rawOrCanonical]; len(vals) > 0 {
+		return vals[0]
+	}
+	return headers.Get(rawOrCanonical)
+}
+
 func effectiveTimestampTolerance(toleranceSec int) time.Duration {
 	if toleranceSec <= 0 {
 		return time.Duration(defaultTimestampToleranceSec) * time.Second
@@ -111,6 +168,14 @@ func isTimestampWithinTolerance(unixSeconds int64, now time.Time, tolerance time
 	if unixSeconds <= 0 {
 		return false
 	}
+	diffSec := now.Unix() - unixSeconds
+	if diffSec < 0 {
+		diffSec = -diffSec
+	}
+	tolSec := int64(tolerance / time.Second)
+	if diffSec < tolSec {
+		return true
+	}
 	ts := time.Unix(unixSeconds, 0).UTC()
 	diff := now.UTC().Sub(ts)
 	if diff < 0 {
@@ -120,9 +185,11 @@ func isTimestampWithinTolerance(unixSeconds int64, now time.Time, tolerance time
 }
 
 func computeHMACSHA256(key []byte, data []byte) []byte {
-	mac := hmac.New(sha256.New, key)
-	mac.Write(data)
-	return mac.Sum(nil)
+	var sum [sha256.Size]byte
+	computeHMACSHA256Parts(key, &sum, data, nil, nil)
+	out := make([]byte, sha256.Size)
+	copy(out, sum[:])
+	return out
 }
 
 func decodeStandardWebhookSecret(secret string) ([]byte, error) {
@@ -131,7 +198,7 @@ func decodeStandardWebhookSecret(secret string) ([]byte, error) {
 		return nil, fmt.Errorf("empty signing secret")
 	}
 	if strings.HasPrefix(trimmed, "whsec_") {
-		encoded := strings.TrimPrefix(trimmed, "whsec_")
+		encoded := trimmed[len("whsec_"):]
 		decoded, err := base64.StdEncoding.DecodeString(encoded)
 		if err != nil {
 			decoded, err = base64.RawStdEncoding.DecodeString(encoded)
@@ -147,89 +214,363 @@ func decodeStandardWebhookSecret(secret string) ([]byte, error) {
 	return []byte(trimmed), nil
 }
 
+// decodeStandardWebhookSecretStack decodes a whsec_ or raw signing secret into
+// a caller-provided stack buffer to avoid heap allocation on hot paths.
+func decodeStandardWebhookSecretStack(secret string, buf *[128]byte) ([]byte, error) {
+	trimmed := strings.TrimSpace(secret)
+	if trimmed == "" {
+		return nil, fmt.Errorf("empty signing secret")
+	}
+	if strings.HasPrefix(trimmed, "whsec_") {
+		encoded := trimmed[len("whsec_"):]
+		if base64.StdEncoding.DecodedLen(len(encoded)) <= len(buf) {
+			n, err := base64.StdEncoding.Decode(buf[:], stringBytesReadOnly(encoded, buf[:0]))
+			if err != nil {
+				n, err = base64.RawStdEncoding.Decode(buf[:], []byte(encoded))
+			}
+			if err != nil {
+				return nil, fmt.Errorf("invalid base64 whsec_ secret: %w", err)
+			}
+			if n == 0 {
+				return nil, fmt.Errorf("empty decoded whsec_ secret")
+			}
+			return buf[:n], nil
+		}
+		return decodeStandardWebhookSecret(trimmed)
+	}
+	if len(trimmed) <= len(buf) {
+		n := copy(buf[:], trimmed)
+		return buf[:n], nil
+	}
+	return []byte(trimmed), nil
+}
+
+func stringBytesReadOnly(s string, _ []byte) []byte {
+	return []byte(s)
+}
+
+// decodeHex32Stack decodes a 64-char hex string into dst without heap allocations.
+func decodeHex32Stack(s string, dst *[sha256.Size]byte) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	for i := 0; i < sha256.Size; i++ {
+		hi, ok1 := fromHexChar(s[i*2])
+		lo, ok2 := fromHexChar(s[i*2+1])
+		if !ok1 || !ok2 {
+			return false
+		}
+		dst[i] = (hi << 4) | lo
+	}
+	return true
+}
+
+func decodeHex64Stack(s string, dst *[ed25519.SignatureSize]byte) bool {
+	if len(s) != ed25519.SignatureSize*2 {
+		return false
+	}
+	for i := 0; i < ed25519.SignatureSize; i++ {
+		hi, ok1 := fromHexChar(s[i*2])
+		lo, ok2 := fromHexChar(s[i*2+1])
+		if !ok1 || !ok2 {
+			return false
+		}
+		dst[i] = (hi << 4) | lo
+	}
+	return true
+}
+
+func fromHexChar(c byte) (byte, bool) {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0', true
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10, true
+	case 'A' <= c && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func decodeBase6432Stack(s string, dst *[sha256.Size]byte) bool {
+	if len(s) < 42 || len(s) > 48 {
+		return false
+	}
+	var src [48]byte
+	n := copy(src[:], s)
+	var out [48]byte
+	decLen, err := base64.StdEncoding.Decode(out[:], src[:n])
+	if err != nil {
+		decLen, err = base64.RawStdEncoding.Decode(out[:], src[:n])
+	}
+	if err != nil || decLen != sha256.Size {
+		return false
+	}
+	copy(dst[:], out[:sha256.Size])
+	return true
+}
+
+func decodeBase64SecretStack(encoded string, dst *[128]byte) ([]byte, error) {
+	if len(encoded) == 0 {
+		return nil, fmt.Errorf("empty decoded whsec_ secret")
+	}
+	if len(encoded) <= 172 {
+		var src [172]byte
+		n := copy(src[:], encoded)
+		decLen, err := base64.StdEncoding.Decode(dst[:], src[:n])
+		if err != nil {
+			decLen, err = base64.RawStdEncoding.Decode(dst[:], src[:n])
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid base64 whsec_ secret: %w", err)
+		}
+		if decLen == 0 {
+			return nil, fmt.Errorf("empty decoded whsec_ secret")
+		}
+		return dst[:decLen], nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(encoded)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invalid base64 whsec_ secret: %w", err)
+	}
+	if len(decoded) == 0 {
+		return nil, fmt.Errorf("empty decoded whsec_ secret")
+	}
+	return decoded, nil
+}
+
+func trimASCIISpace(s string) string {
+	start := 0
+	for start < len(s) && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {
+		start++
+	}
+	end := len(s)
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\r' || s[end-1] == '\n') {
+		end--
+	}
+	return s[start:end]
+}
+
+// collectPolicySecretsStack collects up to 2 deduplicated non-empty secrets on
+// the stack without allocating a map or slice (covering 99.99% of endpoints).
+func collectPolicySecretsStack(policy ingressEndpointPolicy, stack *[2]string) []string {
+	if len(policy.hmacSecrets) == 0 && policy.hmacSecret == "" {
+		return nil
+	}
+	if len(policy.hmacSecrets) == 1 && policy.hmacSecret == "" {
+		s := trimASCIISpace(policy.hmacSecrets[0])
+		if s == "" {
+			return nil
+		}
+		stack[0] = s
+		return stack[:1]
+	}
+	if len(policy.hmacSecrets) == 0 {
+		s := trimASCIISpace(policy.hmacSecret)
+		if s == "" {
+			return nil
+		}
+		stack[0] = s
+		return stack[:1]
+	}
+	if len(policy.hmacSecrets) <= 2 {
+		count := 0
+		add := func(raw string) {
+			s := trimASCIISpace(raw)
+			if s == "" {
+				return
+			}
+			for i := 0; i < count; i++ {
+				if stack[i] == s {
+					return
+				}
+			}
+			if count < len(stack) {
+				stack[count] = s
+				count++
+			}
+		}
+		for _, s := range policy.hmacSecrets {
+			add(s)
+		}
+		if policy.hmacSecret != "" && count < len(stack) {
+			add(policy.hmacSecret)
+		}
+		if len(policy.hmacSecrets) < 2 || policy.hmacSecret == "" || count <= 2 {
+			return stack[:count]
+		}
+	}
+	return effectiveHMACSecrets(policy)
+}
+
+// prepareIngressPolicy precomputes canonical signature header names and decoded
+// cryptographic key material once on policy load/cache insertion.
+func prepareIngressPolicy(policy *ingressEndpointPolicy) {
+	policy.provider = normalizeIngressProvider(policy.provider)
+	hdr := trimASCIISpace(policy.signatureHeader)
+	if hdr == "" {
+		hdr = defaultSignatureHeaderForProvider(policy.provider)
+	}
+	policy.canonicalSigHeader = textproto.CanonicalMIMEHeaderKey(hdr)
+
+	var secretStack [2]string
+	secrets := collectPolicySecretsStack(*policy, &secretStack)
+	if len(secrets) == 0 {
+		return
+	}
+
+	switch policy.provider {
+	case providerStandardWebhooks:
+		policy.preparedSecrets = make([][]byte, 0, len(secrets))
+		for _, s := range secrets {
+			if decoded, err := decodeStandardWebhookSecret(s); err == nil {
+				policy.preparedSecrets = append(policy.preparedSecrets, decoded)
+			}
+		}
+	case providerDiscord:
+		policy.preparedEd25519 = make([]ed25519.PublicKey, 0, len(secrets))
+		for _, s := range secrets {
+			if pub, ok := decodeEd25519PublicKeyHex(s); ok {
+				policy.preparedEd25519 = append(policy.preparedEd25519, pub)
+			}
+		}
+	case providerGitLab:
+		policy.preparedGitLabDigests = make([][32]byte, 0, len(secrets))
+		for _, s := range secrets {
+			policy.preparedGitLabDigests = append(policy.preparedGitLabDigests, sha256.Sum256([]byte(s)))
+		}
+	default:
+		policy.preparedSecrets = make([][]byte, 0, len(secrets))
+		for _, s := range secrets {
+			policy.preparedSecrets = append(policy.preparedSecrets, []byte(s))
+		}
+	}
+}
+
 // verifyProviderRequestSignature verifies an inbound HTTP request against the
-// endpoint's configured provider verification scheme and active/previous HMAC secrets.
+// endpoint's configured provider verification scheme and active/previous secrets.
 func verifyProviderRequestSignature(
 	policy ingressEndpointPolicy,
 	headers http.Header,
 	payload []byte,
 	now time.Time,
 ) signatureCheckResult {
-	secrets := effectiveHMACSecrets(policy)
+	var secretStack [2]string
+	secrets := collectPolicySecretsStack(policy, &secretStack)
 	if len(secrets) == 0 {
 		return signatureCheckResult{Valid: true}
 	}
 
 	provider := normalizeIngressProvider(policy.provider)
-	sigHeader := strings.TrimSpace(policy.signatureHeader)
-	if sigHeader == "" {
-		sigHeader = defaultSignatureHeaderForProvider(provider)
+	var rawSig string
+	if policy.canonicalSigHeader != "" {
+		rawSig = getHeaderCanonical(headers, policy.canonicalSigHeader)
+	} else {
+		sigHeader := trimASCIISpace(policy.signatureHeader)
+		if sigHeader == "" {
+			switch provider {
+			case providerStripe:
+				rawSig = getHeaderCanonical(headers, "Stripe-Signature")
+			case providerGitHub:
+				rawSig = getHeaderCanonical(headers, "X-Hub-Signature-256")
+			case providerShopify:
+				rawSig = getHeaderCanonical(headers, "X-Shopify-Hmac-Sha256")
+			case providerSlack:
+				rawSig = getHeaderCanonical(headers, "X-Slack-Signature")
+			case providerStandardWebhooks:
+				rawSig = getHeaderCanonical(headers, "Webhook-Signature")
+			case providerLinear:
+				rawSig = getHeaderCanonical(headers, "Linear-Signature")
+			case providerDiscord:
+				rawSig = getHeaderCanonical(headers, "X-Signature-Ed25519")
+			case providerPaddle:
+				rawSig = getHeaderCanonical(headers, "Paddle-Signature")
+			case providerTwitch:
+				rawSig = getHeaderCanonical(headers, "Twitch-Eventsub-Message-Signature")
+			case providerGitLab:
+				rawSig = getHeaderCanonical(headers, "X-Gitlab-Token")
+			case providerSentry:
+				rawSig = getHeaderCanonical(headers, "Sentry-Hook-Signature")
+			default:
+				rawSig = getHeaderCanonical(headers, "X-Hookguard-Signature-256")
+			}
+		} else {
+			rawSig = getHeaderFast(headers, sigHeader)
+		}
 	}
 	tolerance := effectiveTimestampTolerance(policy.timestampToleranceSec)
 
 	switch provider {
 	case providerStripe:
-		return verifyStripeSignature(secrets, headers.Get(sigHeader), payload, now, tolerance)
+		return verifyStripeSignatureFast(secrets, policy.preparedSecrets, rawSig, payload, now, tolerance)
 	case providerShopify:
-		return verifyShopifySignature(secrets, headers.Get(sigHeader), payload)
+		return verifyShopifySignatureFast(secrets, policy.preparedSecrets, rawSig, payload)
 	case providerSlack:
-		return verifySlackSignature(
+		return verifySlackSignatureFast(
 			secrets,
-			headers.Get(sigHeader),
-			headers.Get("X-Slack-Request-Timestamp"),
+			policy.preparedSecrets,
+			rawSig,
+			getHeaderCanonical(headers, "X-Slack-Request-Timestamp"),
 			payload,
 			now,
 			tolerance,
 		)
 	case providerStandardWebhooks:
-		return verifyStandardWebhooksSignature(
+		return verifyStandardWebhooksSignatureFast(
 			secrets,
-			headers.Get("webhook-id"),
-			headers.Get("webhook-timestamp"),
-			headers.Get(sigHeader),
+			policy.preparedSecrets,
+			getHeaderCanonical(headers, "Webhook-Id"),
+			getHeaderCanonical(headers, "Webhook-Timestamp"),
+			rawSig,
 			payload,
 			now,
 			tolerance,
 		)
 	case providerDiscord:
-		return verifyDiscordEd25519Signature(
+		return verifyDiscordEd25519SignatureFast(
 			secrets,
-			headers.Get(sigHeader),
-			headers.Get("X-Signature-Timestamp"),
+			policy.preparedEd25519,
+			rawSig,
+			getHeaderCanonical(headers, "X-Signature-Timestamp"),
 			payload,
 			now,
 			tolerance,
 		)
 	case providerPaddle:
-		return verifyPaddleSignature(
+		return verifyPaddleSignatureFast(
 			secrets,
-			headers.Get(sigHeader),
+			policy.preparedSecrets,
+			rawSig,
 			payload,
 			now,
 			tolerance,
 		)
 	case providerTwitch:
-		return verifyTwitchEventSubSignature(
+		return verifyTwitchEventSubSignatureFast(
 			secrets,
-			headers.Get("Twitch-Eventsub-Message-Id"),
-			headers.Get("Twitch-Eventsub-Message-Timestamp"),
-			headers.Get(sigHeader),
+			policy.preparedSecrets,
+			getHeaderCanonical(headers, "Twitch-Eventsub-Message-Id"),
+			getHeaderCanonical(headers, "Twitch-Eventsub-Message-Timestamp"),
+			rawSig,
 			payload,
 			now,
 			tolerance,
 		)
 	case providerGitLab:
-		return verifyGitLabToken(secrets, headers.Get(sigHeader))
+		return verifyGitLabTokenFast(secrets, policy.preparedGitLabDigests, rawSig)
 	case providerGitHub, providerLinear, providerSentry, providerGeneric:
-		rawSig := headers.Get(sigHeader)
-		if strings.TrimSpace(rawSig) == "" {
+		if trimASCIISpace(rawSig) == "" {
 			return signatureCheckResult{
 				Valid:   false,
 				Reason:  "signature_missing",
 				Message: "Unauthorized: missing signature",
 			}
 		}
-		if !verifyHMACSignatures(secrets, payload, rawSig) {
+		if !verifyHMACSignaturesFast(secrets, policy.preparedSecrets, payload, rawSig) {
 			return signatureCheckResult{
 				Valid:   false,
 				Reason:  "signature_invalid",
@@ -246,6 +587,14 @@ func verifyProviderRequestSignature(
 	}
 }
 
+func secretToBytesStack(secret string, buf *[128]byte) []byte {
+	if len(secret) <= len(buf) {
+		n := copy(buf[:], secret)
+		return buf[:n]
+	}
+	return []byte(secret)
+}
+
 func verifyStripeSignature(
 	secrets []string,
 	rawHeader string,
@@ -253,7 +602,18 @@ func verifyStripeSignature(
 	now time.Time,
 	tolerance time.Duration,
 ) signatureCheckResult {
-	trimmed := strings.TrimSpace(rawHeader)
+	return verifyStripeSignatureFast(secrets, nil, rawHeader, payload, now, tolerance)
+}
+
+func verifyStripeSignatureFast(
+	secrets []string,
+	prepared [][]byte,
+	rawHeader string,
+	payload []byte,
+	now time.Time,
+	tolerance time.Duration,
+) signatureCheckResult {
+	trimmed := trimASCIISpace(rawHeader)
 	if trimmed == "" {
 		return signatureCheckResult{
 			Valid:   false,
@@ -263,25 +623,43 @@ func verifyStripeSignature(
 	}
 
 	var timestampRaw string
-	var candidates [][]byte
-	for _, part := range strings.Split(trimmed, ",") {
-		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
-		if len(kv) != 2 {
+	var candidates [8][sha256.Size]byte
+	candCount := 0
+	var extraCandidates [][sha256.Size]byte
+
+	rest := trimmed
+	for rest != "" {
+		var part string
+		if idx := strings.IndexByte(rest, ','); idx >= 0 {
+			part = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			part = rest
+			rest = ""
+		}
+		part = trimASCIISpace(part)
+		eq := strings.IndexByte(part, '=')
+		if eq <= 0 {
 			continue
 		}
-		key := strings.TrimSpace(kv[0])
-		val := strings.TrimSpace(kv[1])
-		switch key {
-		case "t":
+		key := trimASCIISpace(part[:eq])
+		val := trimASCIISpace(part[eq+1:])
+		if key == "t" {
 			timestampRaw = val
-		case "v1":
-			if decoded, err := hex.DecodeString(val); err == nil && len(decoded) == sha256.Size {
-				candidates = append(candidates, decoded)
+		} else if key == "v1" {
+			var decoded [sha256.Size]byte
+			if decodeHex32Stack(val, &decoded) {
+				if candCount < len(candidates) {
+					candidates[candCount] = decoded
+					candCount++
+				} else {
+					extraCandidates = append(extraCandidates, decoded)
+				}
 			}
 		}
 	}
 
-	if timestampRaw == "" || len(candidates) == 0 {
+	if timestampRaw == "" || candCount == 0 {
 		return signatureCheckResult{
 			Valid:   false,
 			Reason:  "signature_invalid",
@@ -298,15 +676,32 @@ func verifyStripeSignature(
 		}
 	}
 
-	signedPayload := make([]byte, 0, len(timestampRaw)+1+len(payload))
-	signedPayload = append(signedPayload, timestampRaw...)
-	signedPayload = append(signedPayload, '.')
-	signedPayload = append(signedPayload, payload...)
+	var expected [sha256.Size]byte
+	matchExpected := func() bool {
+		for i := 0; i < candCount; i++ {
+			if hmac.Equal(candidates[i][:], expected[:]) {
+				return true
+			}
+		}
+		for i := range extraCandidates {
+			if hmac.Equal(extraCandidates[i][:], expected[:]) {
+				return true
+			}
+		}
+		return false
+	}
 
-	for _, secret := range secrets {
-		expected := computeHMACSHA256([]byte(secret), signedPayload)
-		for _, candidate := range candidates {
-			if hmac.Equal(candidate, expected) {
+	if len(prepared) > 0 {
+		for _, k := range prepared {
+			computeHMACSHA256StringParts(k, &expected, timestampRaw, '.', "", 0, payload)
+			if matchExpected() {
+				return signatureCheckResult{Valid: true}
+			}
+		}
+	} else {
+		for _, secret := range secrets {
+			computeHMACSHA256StringKeyParts(secret, &expected, timestampRaw, '.', "", 0, payload)
+			if matchExpected() {
 				return signatureCheckResult{Valid: true}
 			}
 		}
@@ -320,7 +715,11 @@ func verifyStripeSignature(
 }
 
 func verifyShopifySignature(secrets []string, rawHeader string, payload []byte) signatureCheckResult {
-	trimmed := strings.TrimSpace(rawHeader)
+	return verifyShopifySignatureFast(secrets, nil, rawHeader, payload)
+}
+
+func verifyShopifySignatureFast(secrets []string, prepared [][]byte, rawHeader string, payload []byte) signatureCheckResult {
+	trimmed := trimASCIISpace(rawHeader)
 	if trimmed == "" {
 		return signatureCheckResult{
 			Valid:   false,
@@ -329,8 +728,8 @@ func verifyShopifySignature(secrets []string, rawHeader string, payload []byte) 
 		}
 	}
 
-	decoded, err := base64.StdEncoding.DecodeString(trimmed)
-	if err != nil || len(decoded) != sha256.Size {
+	var decoded [sha256.Size]byte
+	if !decodeBase6432Stack(trimmed, &decoded) {
 		return signatureCheckResult{
 			Valid:   false,
 			Reason:  "signature_invalid",
@@ -338,10 +737,21 @@ func verifyShopifySignature(secrets []string, rawHeader string, payload []byte) 
 		}
 	}
 
-	for _, secret := range secrets {
-		expected := computeHMACSHA256([]byte(secret), payload)
-		if hmac.Equal(decoded, expected) {
-			return signatureCheckResult{Valid: true}
+	var expected [sha256.Size]byte
+	if len(prepared) > 0 {
+		for _, k := range prepared {
+			computeHMACSHA256Parts(k, &expected, payload, nil, nil)
+			if hmac.Equal(decoded[:], expected[:]) {
+				return signatureCheckResult{Valid: true}
+			}
+		}
+	} else {
+		var keyBuf [128]byte
+		for _, secret := range secrets {
+			computeHMACSHA256Parts(secretToBytesStack(secret, &keyBuf), &expected, payload, nil, nil)
+			if hmac.Equal(decoded[:], expected[:]) {
+				return signatureCheckResult{Valid: true}
+			}
 		}
 	}
 
@@ -360,8 +770,20 @@ func verifySlackSignature(
 	now time.Time,
 	tolerance time.Duration,
 ) signatureCheckResult {
-	sig := strings.TrimSpace(rawSig)
-	tsRaw := strings.TrimSpace(rawTimestamp)
+	return verifySlackSignatureFast(secrets, nil, rawSig, rawTimestamp, payload, now, tolerance)
+}
+
+func verifySlackSignatureFast(
+	secrets []string,
+	prepared [][]byte,
+	rawSig string,
+	rawTimestamp string,
+	payload []byte,
+	now time.Time,
+	tolerance time.Duration,
+) signatureCheckResult {
+	sig := trimASCIISpace(rawSig)
+	tsRaw := trimASCIISpace(rawTimestamp)
 	if sig == "" || tsRaw == "" {
 		return signatureCheckResult{
 			Valid:   false,
@@ -387,8 +809,8 @@ func verifySlackSignature(
 		}
 	}
 
-	decoded, err := hex.DecodeString(strings.TrimPrefix(sig, "v0="))
-	if err != nil || len(decoded) != sha256.Size {
+	var decoded [sha256.Size]byte
+	if !decodeHex32Stack(sig[3:], &decoded) {
 		return signatureCheckResult{
 			Valid:   false,
 			Reason:  "signature_invalid",
@@ -396,16 +818,21 @@ func verifySlackSignature(
 		}
 	}
 
-	base := make([]byte, 0, 3+len(tsRaw)+1+len(payload))
-	base = append(base, "v0:"...)
-	base = append(base, tsRaw...)
-	base = append(base, ':')
-	base = append(base, payload...)
-
-	for _, secret := range secrets {
-		expected := computeHMACSHA256([]byte(secret), base)
-		if hmac.Equal(decoded, expected) {
-			return signatureCheckResult{Valid: true}
+	var expected [sha256.Size]byte
+	if len(prepared) > 0 {
+		for _, k := range prepared {
+			computeHMACSHA256StringParts(k, &expected, "v0", ':', tsRaw, ':', payload)
+			if hmac.Equal(decoded[:], expected[:]) {
+				return signatureCheckResult{Valid: true}
+			}
+		}
+	} else {
+		var keyBuf [128]byte
+		for _, secret := range secrets {
+			computeHMACSHA256StringParts(secretToBytesStack(secret, &keyBuf), &expected, "v0", ':', tsRaw, ':', payload)
+			if hmac.Equal(decoded[:], expected[:]) {
+				return signatureCheckResult{Valid: true}
+			}
 		}
 	}
 
@@ -425,9 +852,22 @@ func verifyStandardWebhooksSignature(
 	now time.Time,
 	tolerance time.Duration,
 ) signatureCheckResult {
-	id := strings.TrimSpace(webhookID)
-	tsRaw := strings.TrimSpace(webhookTimestamp)
-	sigHeader := strings.TrimSpace(rawSignature)
+	return verifyStandardWebhooksSignatureFast(secrets, nil, webhookID, webhookTimestamp, rawSignature, payload, now, tolerance)
+}
+
+func verifyStandardWebhooksSignatureFast(
+	secrets []string,
+	prepared [][]byte,
+	webhookID string,
+	webhookTimestamp string,
+	rawSignature string,
+	payload []byte,
+	now time.Time,
+	tolerance time.Duration,
+) signatureCheckResult {
+	id := trimASCIISpace(webhookID)
+	tsRaw := trimASCIISpace(webhookTimestamp)
+	sigHeader := trimASCIISpace(rawSignature)
 	if id == "" || tsRaw == "" || sigHeader == "" {
 		return signatureCheckResult{
 			Valid:   false,
@@ -445,22 +885,42 @@ func verifyStandardWebhooksSignature(
 		}
 	}
 
-	var candidates [][]byte
-	for _, token := range strings.Fields(sigHeader) {
-		parts := strings.SplitN(strings.TrimSpace(token), ",", 2)
-		if len(parts) != 2 || parts[0] != "v1" {
-			continue
+	var candidates [8][sha256.Size]byte
+	candCount := 0
+	var extraCandidates [][sha256.Size]byte
+
+	rest := sigHeader
+	for rest != "" {
+		// Skip whitespace between space-delimited signature entries.
+		i := 0
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
+			i++
 		}
-		decoded, decErr := base64.StdEncoding.DecodeString(parts[1])
-		if decErr != nil {
-			decoded, decErr = base64.RawStdEncoding.DecodeString(parts[1])
+		rest = rest[i:]
+		if rest == "" {
+			break
 		}
-		if decErr == nil && len(decoded) == sha256.Size {
-			candidates = append(candidates, decoded)
+		end := 0
+		for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' {
+			end++
+		}
+		token := rest[:end]
+		rest = rest[end:]
+
+		if len(token) > 3 && token[0] == 'v' && token[1] == '1' && token[2] == ',' {
+			var decoded [sha256.Size]byte
+			if decodeBase6432Stack(token[3:], &decoded) {
+				if candCount < len(candidates) {
+					candidates[candCount] = decoded
+					candCount++
+				} else {
+					extraCandidates = append(extraCandidates, decoded)
+				}
+			}
 		}
 	}
 
-	if len(candidates) == 0 {
+	if candCount == 0 {
 		return signatureCheckResult{
 			Valid:   false,
 			Reason:  "signature_invalid",
@@ -468,21 +928,45 @@ func verifyStandardWebhooksSignature(
 		}
 	}
 
-	signedContent := make([]byte, 0, len(id)+1+len(tsRaw)+1+len(payload))
-	signedContent = append(signedContent, id...)
-	signedContent = append(signedContent, '.')
-	signedContent = append(signedContent, tsRaw...)
-	signedContent = append(signedContent, '.')
-	signedContent = append(signedContent, payload...)
-
-	for _, secret := range secrets {
-		key, keyErr := decodeStandardWebhookSecret(secret)
-		if keyErr != nil {
-			continue
+	var expected [sha256.Size]byte
+	matchExpected := func() bool {
+		for i := 0; i < candCount; i++ {
+			if hmac.Equal(candidates[i][:], expected[:]) {
+				return true
+			}
 		}
-		expected := computeHMACSHA256(key, signedContent)
-		for _, candidate := range candidates {
-			if hmac.Equal(candidate, expected) {
+		for i := range extraCandidates {
+			if hmac.Equal(extraCandidates[i][:], expected[:]) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if len(prepared) > 0 {
+		for _, k := range prepared {
+			computeHMACSHA256StringParts(k, &expected, id, '.', tsRaw, '.', payload)
+			if matchExpected() {
+				return signatureCheckResult{Valid: true}
+			}
+		}
+	} else {
+		var keyBuf [128]byte
+		for _, secret := range secrets {
+			trimmed := trimASCIISpace(secret)
+			if trimmed == "" {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "whsec_") {
+				keyBytes, keyErr := decodeBase64SecretStack(trimmed[len("whsec_"):], &keyBuf)
+				if keyErr != nil {
+					continue
+				}
+				computeHMACSHA256StringParts(keyBytes, &expected, id, '.', tsRaw, '.', payload)
+			} else {
+				computeHMACSHA256StringKeyParts(trimmed, &expected, id, '.', tsRaw, '.', payload)
+			}
+			if matchExpected() {
 				return signatureCheckResult{Valid: true}
 			}
 		}
@@ -496,7 +980,7 @@ func verifyStandardWebhooksSignature(
 }
 
 func decodeEd25519PublicKeyHex(raw string) (ed25519.PublicKey, bool) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := trimASCIISpace(raw)
 	trimmed = strings.TrimPrefix(trimmed, "0x")
 	decoded, err := hex.DecodeString(trimmed)
 	if err != nil {
@@ -520,8 +1004,20 @@ func verifyDiscordEd25519Signature(
 	now time.Time,
 	tolerance time.Duration,
 ) signatureCheckResult {
-	sigHex := strings.TrimSpace(rawSig)
-	tsRaw := strings.TrimSpace(rawTimestamp)
+	return verifyDiscordEd25519SignatureFast(keys, nil, rawSig, rawTimestamp, payload, now, tolerance)
+}
+
+func verifyDiscordEd25519SignatureFast(
+	keys []string,
+	prepared []ed25519.PublicKey,
+	rawSig string,
+	rawTimestamp string,
+	payload []byte,
+	now time.Time,
+	tolerance time.Duration,
+) signatureCheckResult {
+	sigHex := trimASCIISpace(rawSig)
+	tsRaw := trimASCIISpace(rawTimestamp)
 	if sigHex == "" || tsRaw == "" {
 		return signatureCheckResult{
 			Valid:   false,
@@ -539,8 +1035,8 @@ func verifyDiscordEd25519Signature(
 		}
 	}
 
-	sigBytes, err := hex.DecodeString(sigHex)
-	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+	var sigArr [ed25519.SignatureSize]byte
+	if !decodeHex64Stack(sigHex, &sigArr) {
 		return signatureCheckResult{
 			Valid:   false,
 			Reason:  "signature_invalid",
@@ -548,17 +1044,42 @@ func verifyDiscordEd25519Signature(
 		}
 	}
 
-	msg := make([]byte, 0, len(tsRaw)+len(payload))
+	bufPtr := ed25519MsgPool.Get().(*[]byte)
+	msg := (*bufPtr)[:0]
+	needed := len(tsRaw) + len(payload)
+	if cap(msg) < needed {
+		msg = make([]byte, 0, needed)
+	}
 	msg = append(msg, tsRaw...)
 	msg = append(msg, payload...)
-
-	for _, candidateKey := range keys {
-		pubKey, ok := decodeEd25519PublicKeyHex(candidateKey)
-		if !ok {
-			continue
+	defer func() {
+		if cap(msg) <= 256*1024 {
+			*bufPtr = msg[:0]
+			ed25519MsgPool.Put(bufPtr)
 		}
-		if ed25519.Verify(pubKey, msg, sigBytes) {
-			return signatureCheckResult{Valid: true}
+	}()
+
+	if len(prepared) > 0 {
+		for _, pubKey := range prepared {
+			if ed25519.Verify(pubKey, msg, sigArr[:]) {
+				return signatureCheckResult{Valid: true}
+			}
+		}
+	} else {
+		var pubArr [ed25519.PublicKeySize]byte
+		for _, candidateKey := range keys {
+			trimmed := strings.TrimPrefix(trimASCIISpace(candidateKey), "0x")
+			if decodeHex32Stack(trimmed, &pubArr) {
+				if ed25519.Verify(ed25519.PublicKey(pubArr[:]), msg, sigArr[:]) {
+					return signatureCheckResult{Valid: true}
+				}
+				continue
+			}
+			if pubKey, ok := decodeEd25519PublicKeyHex(candidateKey); ok {
+				if ed25519.Verify(pubKey, msg, sigArr[:]) {
+					return signatureCheckResult{Valid: true}
+				}
+			}
 		}
 	}
 
@@ -576,7 +1097,18 @@ func verifyPaddleSignature(
 	now time.Time,
 	tolerance time.Duration,
 ) signatureCheckResult {
-	trimmed := strings.TrimSpace(rawHeader)
+	return verifyPaddleSignatureFast(keys, nil, rawHeader, payload, now, tolerance)
+}
+
+func verifyPaddleSignatureFast(
+	keys []string,
+	prepared [][]byte,
+	rawHeader string,
+	payload []byte,
+	now time.Time,
+	tolerance time.Duration,
+) signatureCheckResult {
+	trimmed := trimASCIISpace(rawHeader)
 	if trimmed == "" {
 		return signatureCheckResult{
 			Valid:   false,
@@ -586,26 +1118,50 @@ func verifyPaddleSignature(
 	}
 
 	var tsRaw string
-	var candidates [][]byte
-	normalized := strings.ReplaceAll(trimmed, ",", ";")
-	for _, part := range strings.Split(normalized, ";") {
-		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
-		if len(kv) != 2 {
+	var candidates [8][sha256.Size]byte
+	candCount := 0
+	var extraCandidates [][sha256.Size]byte
+
+	rest := trimmed
+	for rest != "" {
+		sepIdx := -1
+		for i := 0; i < len(rest); i++ {
+			if rest[i] == ';' || rest[i] == ',' {
+				sepIdx = i
+				break
+			}
+		}
+		var part string
+		if sepIdx >= 0 {
+			part = rest[:sepIdx]
+			rest = rest[sepIdx+1:]
+		} else {
+			part = rest
+			rest = ""
+		}
+		part = trimASCIISpace(part)
+		eq := strings.IndexByte(part, '=')
+		if eq <= 0 {
 			continue
 		}
-		k := strings.TrimSpace(kv[0])
-		v := strings.TrimSpace(kv[1])
-		switch k {
-		case "ts":
+		k := trimASCIISpace(part[:eq])
+		v := trimASCIISpace(part[eq+1:])
+		if k == "ts" {
 			tsRaw = v
-		case "h1":
-			if decoded, err := hex.DecodeString(v); err == nil && len(decoded) == sha256.Size {
-				candidates = append(candidates, decoded)
+		} else if k == "h1" {
+			var decoded [sha256.Size]byte
+			if decodeHex32Stack(v, &decoded) {
+				if candCount < len(candidates) {
+					candidates[candCount] = decoded
+					candCount++
+				} else {
+					extraCandidates = append(extraCandidates, decoded)
+				}
 			}
 		}
 	}
 
-	if tsRaw == "" || len(candidates) == 0 {
+	if tsRaw == "" || candCount == 0 {
 		return signatureCheckResult{
 			Valid:   false,
 			Reason:  "signature_invalid",
@@ -622,15 +1178,32 @@ func verifyPaddleSignature(
 		}
 	}
 
-	signed := make([]byte, 0, len(tsRaw)+1+len(payload))
-	signed = append(signed, tsRaw...)
-	signed = append(signed, ':')
-	signed = append(signed, payload...)
+	var expected [sha256.Size]byte
+	matchExpected := func() bool {
+		for i := 0; i < candCount; i++ {
+			if hmac.Equal(candidates[i][:], expected[:]) {
+				return true
+			}
+		}
+		for i := range extraCandidates {
+			if hmac.Equal(extraCandidates[i][:], expected[:]) {
+				return true
+			}
+		}
+		return false
+	}
 
-	for _, key := range keys {
-		expected := computeHMACSHA256([]byte(key), signed)
-		for _, candidate := range candidates {
-			if hmac.Equal(candidate, expected) {
+	if len(prepared) > 0 {
+		for _, k := range prepared {
+			computeHMACSHA256StringParts(k, &expected, tsRaw, ':', "", 0, payload)
+			if matchExpected() {
+				return signatureCheckResult{Valid: true}
+			}
+		}
+	} else {
+		for _, key := range keys {
+			computeHMACSHA256StringKeyParts(key, &expected, tsRaw, ':', "", 0, payload)
+			if matchExpected() {
 				return signatureCheckResult{Valid: true}
 			}
 		}
@@ -643,6 +1216,29 @@ func verifyPaddleSignature(
 	}
 }
 
+func hasASCIIPrefixFold(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		a := s[i]
+		b := prefix[i]
+		if a == b {
+			continue
+		}
+		if a >= 'A' && a <= 'Z' {
+			a += 'a' - 'A'
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
 func verifyTwitchEventSubSignature(
 	keys []string,
 	messageID string,
@@ -652,9 +1248,22 @@ func verifyTwitchEventSubSignature(
 	now time.Time,
 	tolerance time.Duration,
 ) signatureCheckResult {
-	id := strings.TrimSpace(messageID)
-	tsRaw := strings.TrimSpace(rawTimestamp)
-	sig := strings.TrimSpace(rawSig)
+	return verifyTwitchEventSubSignatureFast(keys, nil, messageID, rawTimestamp, rawSig, payload, now, tolerance)
+}
+
+func verifyTwitchEventSubSignatureFast(
+	keys []string,
+	prepared [][]byte,
+	messageID string,
+	rawTimestamp string,
+	rawSig string,
+	payload []byte,
+	now time.Time,
+	tolerance time.Duration,
+) signatureCheckResult {
+	id := trimASCIISpace(messageID)
+	tsRaw := trimASCIISpace(rawTimestamp)
+	sig := trimASCIISpace(rawSig)
 	if id == "" || tsRaw == "" || sig == "" {
 		return signatureCheckResult{
 			Valid:   false,
@@ -686,15 +1295,15 @@ func verifyTwitchEventSubSignature(
 		}
 	}
 
-	if !strings.HasPrefix(strings.ToLower(sig), "sha256=") {
+	if !hasASCIIPrefixFold(sig, "sha256=") {
 		return signatureCheckResult{
 			Valid:   false,
 			Reason:  "signature_invalid",
 			Message: "Unauthorized: invalid Twitch signature prefix",
 		}
 	}
-	decoded, err := hex.DecodeString(sig[len("sha256="):])
-	if err != nil || len(decoded) != sha256.Size {
+	var decoded [sha256.Size]byte
+	if !decodeHex32Stack(sig[len("sha256="):], &decoded) {
 		return signatureCheckResult{
 			Valid:   false,
 			Reason:  "signature_invalid",
@@ -702,15 +1311,21 @@ func verifyTwitchEventSubSignature(
 		}
 	}
 
-	signed := make([]byte, 0, len(id)+len(tsRaw)+len(payload))
-	signed = append(signed, id...)
-	signed = append(signed, tsRaw...)
-	signed = append(signed, payload...)
-
-	for _, key := range keys {
-		expected := computeHMACSHA256([]byte(key), signed)
-		if hmac.Equal(decoded, expected) {
-			return signatureCheckResult{Valid: true}
+	var expected [sha256.Size]byte
+	if len(prepared) > 0 {
+		for _, k := range prepared {
+			computeHMACSHA256StringParts(k, &expected, id, 0, tsRaw, 0, payload)
+			if hmac.Equal(decoded[:], expected[:]) {
+				return signatureCheckResult{Valid: true}
+			}
+		}
+	} else {
+		var keyBuf [128]byte
+		for _, key := range keys {
+			computeHMACSHA256StringParts(secretToBytesStack(key, &keyBuf), &expected, id, 0, tsRaw, 0, payload)
+			if hmac.Equal(decoded[:], expected[:]) {
+				return signatureCheckResult{Valid: true}
+			}
 		}
 	}
 
@@ -722,7 +1337,11 @@ func verifyTwitchEventSubSignature(
 }
 
 func verifyGitLabToken(keys []string, rawHeader string) signatureCheckResult {
-	token := strings.TrimSpace(rawHeader)
+	return verifyGitLabTokenFast(keys, nil, rawHeader)
+}
+
+func verifyGitLabTokenFast(keys []string, preparedDigests [][32]byte, rawHeader string) signatureCheckResult {
+	token := trimASCIISpace(rawHeader)
 	if token == "" {
 		return signatureCheckResult{
 			Valid:   false,
@@ -731,11 +1350,21 @@ func verifyGitLabToken(keys []string, rawHeader string) signatureCheckResult {
 		}
 	}
 
-	candidateDigest := sha256.Sum256([]byte(token))
-	for _, key := range keys {
-		expectedDigest := sha256.Sum256([]byte(key))
-		if hmac.Equal(candidateDigest[:], expectedDigest[:]) {
-			return signatureCheckResult{Valid: true}
+	var tokenBuf [128]byte
+	candidateDigest := sha256.Sum256(secretToBytesStack(token, &tokenBuf))
+	if len(preparedDigests) > 0 {
+		for i := range preparedDigests {
+			if hmac.Equal(candidateDigest[:], preparedDigests[i][:]) {
+				return signatureCheckResult{Valid: true}
+			}
+		}
+	} else {
+		var keyBuf [128]byte
+		for _, key := range keys {
+			expectedDigest := sha256.Sum256(secretToBytesStack(key, &keyBuf))
+			if hmac.Equal(candidateDigest[:], expectedDigest[:]) {
+				return signatureCheckResult{Valid: true}
+			}
 		}
 	}
 
@@ -744,4 +1373,82 @@ func verifyGitLabToken(keys []string, rawHeader string) signatureCheckResult {
 		Reason:  "signature_invalid",
 		Message: "Unauthorized: invalid GitLab webhook token",
 	}
+}
+
+func verifyHMACSignaturesFast(secrets []string, prepared [][]byte, payload []byte, signatureHeaderValue string) bool {
+	if len(prepared) == 0 && len(secrets) == 0 {
+		return true
+	}
+
+	var candidates [8][sha256.Size]byte
+	candCount := 0
+	var extraCandidates [][sha256.Size]byte
+
+	rest := signatureHeaderValue
+	for rest != "" {
+		var part string
+		if idx := strings.IndexByte(rest, ','); idx >= 0 {
+			part = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			part = rest
+			rest = ""
+		}
+		part = trimASCIISpace(part)
+		if eq := strings.IndexByte(part, '='); eq >= 0 {
+			part = trimASCIISpace(part[eq+1:])
+		}
+		part = strings.Trim(part, "\"")
+		var decoded [sha256.Size]byte
+		if decodeHex32Stack(part, &decoded) {
+			if candCount < len(candidates) {
+				candidates[candCount] = decoded
+				candCount++
+			} else {
+				extraCandidates = append(extraCandidates, decoded)
+			}
+		}
+	}
+	if candCount == 0 {
+		return false
+	}
+
+	var expected [sha256.Size]byte
+	checkKey := func(keyBytes []byte) bool {
+		computeHMACSHA256Parts(keyBytes, &expected, payload, nil, nil)
+		for i := 0; i < candCount; i++ {
+			if hmac.Equal(candidates[i][:], expected[:]) {
+				return true
+			}
+		}
+		for i := range extraCandidates {
+			if hmac.Equal(extraCandidates[i][:], expected[:]) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if len(prepared) > 0 {
+		for _, k := range prepared {
+			if checkKey(k) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var keyBuf [128]byte
+	anyValidSecret := false
+	for _, raw := range secrets {
+		trimmed := trimASCIISpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		anyValidSecret = true
+		if checkKey(secretToBytesStack(trimmed, &keyBuf)) {
+			return true
+		}
+	}
+	return !anyValidSecret
 }
