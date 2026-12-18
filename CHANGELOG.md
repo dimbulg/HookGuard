@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-19
+
+**The Complete Bidirectional Webhook OS — MIT, Zero Paywalls.** Unifies every capability previously paywalled behind Convoy ($999/mo), Hookdeck ($499/mo), Svix ($490/mo), Hookdeck Outpost, and Hook0 inside the 2.8 MB Zero-GC Rust flagship binary (with zero regression on 3.70M req/s edge / 1.36M req/s strict `fsync` WAL performance).
+
+### Added
+
+- **Bidirectional Outbound Webhooks-as-a-Service (`POST /o/publish` & `POST /api/publish`):**
+  - Publish tenant-scoped outbound events (`tenant_id`, `event_type`, `idempotency_key`, `payload`) backed by strict-`fsync` AES-256-GCM CRC32C WAL, topic glob matching (`invoice.*`), 11-op filters, edge payload transforms, and Standard Webhooks v1 signing (`webhook-id`, `webhook-timestamp`, `webhook-signature`).
+- **White-Label Embeddable Customer Portal (`GET /portal?token=...`, `POST /api/portal-sessions`, `/api/portal/*`):**
+  - Constant-time HMAC-SHA256 tenant-scoped session tokens (`hg_ptl_...` via `hookguard-core/src/portal.rs`) with configurable `brand_name`, `accent_color`, `ttl_sec`, and `read_only` mode.
+  - Self-contained, iframe-ready zero-CDN portal (`rust/crates/hookguard-cli/src/portal.html`) letting SaaS customers self-manage endpoints (with strict SSRF checks), subscribed event types, delivery rate caps, 1-click `whsec_` secret rotation, synthetic test events, and tenant-isolated delivery logs & replays.
+- **Multi-Destination Event Sinks (`hookguard-core/src/sinks.rs` — zero heavy SDK bloat):**
+  - Deliver any inbound route or outbound tenant subscription directly to **`https://`** (Standard Webhooks v1 + `Retry-After`), **`sqs+https://`** (native hardware `ring` **AWS Signature Version 4** `SendMessage`), **`redis://`** (native RESP2 Redis Streams `XADD`), **`nats://`** (native NATS `PUB`), **`file://`** (atomic NDJSON sink for DuckDB/ClickHouse), **`slack://`** (Block Kit), and **`discord://`** (Embeds).
+- **Native OpenTelemetry OTLP/HTTP Tracing & W3C `traceparent` (`hookguard-core/src/otel.rs`):**
+  - End-to-end W3C `traceparent` extraction/generation/propagation across ingress, publish, and outbound delivery, plus a non-blocking batched OTLP/HTTP JSON span exporter (`--otlp-endpoint` / `OTEL_EXPORTER_OTLP_ENDPOINT`) compatible with Jaeger, Grafana Tempo, Datadog, Honeycomb, and SigNoz.
+- **Downstream Delivery Pacing, Concurrency Caps, `Retry-After` Respect & Poison Auto-Disable:**
+  - Per-endpoint `delivery_rate_per_sec` token-bucket pacing, `max_in_flight` concurrency semaphore (`ConcurrencyCap`), HTTP `Retry-After` header honoring, configurable `linear`/`exponential` retry backoff, and automatic poison-endpoint disabling (`auto_disable_after`) with ops alerting.
+- **16 Built-In Webhook Providers (Synced Across Zero-GC Rust Core, Go `ingress/`, Go `cli/`, and Browser Playground):**
+  - Added **Vercel** (`x-vercel-signature`, HMAC-SHA1), **Twilio** (`X-Twilio-Signature`, HMAC-SHA1 Base64), **Telegram** (`X-Telegram-Bot-Api-Secret-Token`, constant-time SHA-256), and **Bitbucket Cloud** (`X-Hub-Signature`, HMAC-SHA256), plus first-class `StandardWebhooks` aliases for **Resend, Clerk, OpenAI, and Supabase**.
+- **GitHub Pages Live Playground, Homebrew Formula & Migration Guides:**
+  - Added `.github/workflows/pages.yml` deploying [`docs/playground/index.html`](docs/playground/index.html) live to `https://dimbulg.github.io/HookGuard/`.
+  - Added [`Formula/hookguard.rb`](Formula/hookguard.rb), [`docs/MIGRATION.md`](docs/MIGRATION.md) (5-minute drop-in guides from Hookdeck, Svix, Convoy, Outpost, ngrok), and full market/TCO matrix in [`docs/COMPARISON.md`](docs/COMPARISON.md).
+
 ## [0.6.0] - 2026-12-19
 
 **Zero-GC Rust Core + Zero-Regression Hybrid Release** — **3.70M req/s** verified edge (**1.80 GB/s**), **1.36M req/s** AES-256-GCM strict `fsync` WAL (**599K req/s** under Apple `F_FULLFSYNC`), **0.98 ms max** Keep-Alive tail latency across 442K requests, **55 ms** `SIGKILL` crash recovery with zero lost events, **2.6 MB** Rust flagship binary, instant zero-account **`hookguard dev --public`** HTTPS tunnel, declarative **edge payload transforms & PII redaction**, formal Rattle/AnTT security contracts, zero-backend interactive browser playground, and a minimal multi-arch standalone Rust container (`ghcr.io/dimbulg/hookguard-standalone`).

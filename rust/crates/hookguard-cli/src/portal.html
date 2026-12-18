@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Webhook Customer Portal — HookGuard</title>
+<style>
+  :root {
+    --bg: #08090c;
+    --panel: #101218;
+    --panel2: #171a23;
+    --border: #252936;
+    --text: #eef1f7;
+    --muted: #8b92a7;
+    --accent: #a3e635;
+    --danger: #f87171;
+    --warn: #fbbf24;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.5; }
+  .shell { max-width: 1040px; margin: 0 auto; padding: 24px 18px 48px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 20px; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 14px var(--accent); }
+  h1 { margin: 0; font-size: 18px; letter-spacing: -0.02em; }
+  .sub { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+  .pill { font-family: var(--mono); font-size: 11px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel2); color: var(--muted); }
+  .pill.ok { border-color: rgba(163,230,53,0.45); color: var(--accent); }
+  .pill.bad { border-color: rgba(248,113,113,0.45); color: var(--danger); }
+  .pill.warn { border-color: rgba(251,191,36,0.45); color: var(--warn); }
+
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+  label { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 5px; }
+  input { width: 100%; background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-family: var(--mono); font-size: 12.5px; outline: none; }
+  input:focus { border-color: var(--accent); }
+  button { background: var(--accent); color: #08090c; border: none; border-radius: 8px; padding: 8px 13px; font-weight: 700; font-size: 12.5px; cursor: pointer; }
+  button:hover { filter: brightness(1.08); }
+  button.sec { background: var(--panel2); color: var(--text); border: 1px solid var(--border); font-weight: 600; }
+  button.danger { background: rgba(248,113,113,0.14); color: var(--danger); border: 1px solid rgba(248,113,113,0.4); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+  .ep-item { border: 1px solid var(--border); background: var(--panel2); border-radius: 10px; padding: 13px 14px; margin-bottom: 10px; }
+  .ep-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; }
+  .ep-url { font-family: var(--mono); font-size: 13px; word-break: break-all; }
+  .secret-box { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: #090b10; border: 1px dashed var(--border); font-family: var(--mono); font-size: 12px; color: var(--accent); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); font-family: var(--mono); }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  .banner { padding: 12px 14px; border-radius: 10px; margin-bottom: 14px; font-family: var(--mono); font-size: 12.5px; display: none; }
+  .banner.err { display: block; background: rgba(248,113,113,0.14); border: 1px solid rgba(248,113,113,0.45); color: var(--danger); }
+  .banner.ok { display: block; background: rgba(163,230,53,0.12); border: 1px solid rgba(163,230,53,0.45); color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand">
+      <div class="dot"></div>
+      <div>
+        <h1 id="brand-name">Webhook Portal</h1>
+        <div class="sub">Tenant: <span id="tenant-id">—</span> · Powered by HookGuard Zero-GC</div>
+      </div>
+    </div>
+    <div class="row">
+      <span class="pill ok" id="session-badge">Signed Session</span>
+      <button class="sec" onclick="refreshAll()">Refresh</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner"></div>
+
+  <section class="card" id="create-card">
+    <h2>Add Webhook Endpoint / Event Destination</h2>
+    <div class="grid">
+      <div>
+        <label>Destination URL (https://, sqs+https://, redis://, nats://, slack://)</label>
+        <input id="f-url" placeholder="https://api.yourapp.com/webhooks" />
+      </div>
+      <div>
+        <label>Subscribed Event Types (comma-separated globs)</label>
+        <input id="f-events" placeholder="invoice.paid, order.*, customer.updated" />
+      </div>
+      <div>
+        <label>Delivery Rate Cap (req/sec, 0 = unlimited)</label>
+        <input id="f-rate" type="number" value="0" min="0" />
+      </div>
+    </div>
+    <div class="row" style="margin-top:12px;">
+      <button id="btn-add" onclick="createEndpoint()">Create Endpoint</button>
+      <span class="sub">Outbound deliveries are signed with Standard Webhooks v1 (<code>webhook-id</code>, <code>webhook-timestamp</code>, <code>webhook-signature</code>).</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Your Endpoints <span class="pill" id="ep-count">0</span></h2>
+    <div id="ep-list"><div class="sub">Loading tenant endpoints...</div></div>
+  </section>
+
+  <section class="card">
+    <h2>Recent Deliveries <span class="pill" id="ev-count">0</span></h2>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Event ID</th><th>Route</th><th>State</th><th>Last Attempt</th><th>Action</th></tr>
+        </thead>
+        <tbody id="ev-body"><tr><td colspan="6" class="sub">Loading...</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<script>
+const params = new URLSearchParams(window.location.search);
+const token = params.get('token') || '';
+let canWrite = true;
+
+function showBanner(msg, isErr) {
+  const b = document.getElementById('banner');
+  b.textContent = msg;
+  b.className = 'banner ' + (isErr ? 'err' : 'ok');
+}
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function init() {
+  if (!token) {
+    showBanner('Missing signed portal session token (?token=hg_ptl_...). Request a session from POST /api/portal-sessions.', true);
+    document.getElementById('create-card').style.display = 'none';
+    return;
+  }
+  try {
+    const me = await api('GET', '/api/portal/me');
+    document.getElementById('brand-name').textContent = me.brand_name || 'Webhook Portal';
+    document.title = (me.brand_name || 'Webhook Portal') + ' — Webhooks';
+    document.getElementById('tenant-id').textContent = me.tenant_id;
+    if (me.accent_color) document.documentElement.style.setProperty('--accent', me.accent_color);
+    canWrite = !!me.can_write;
+    if (!canWrite) document.getElementById('create-card').style.display = 'none';
+    await refreshAll();
+  } catch (e) {
+    showBanner('Portal session invalid or expired: ' + e.message, true);
+    document.getElementById('create-card').style.display = 'none';
+  }
+}
+
+async function refreshAll() {
+  try {
+    const [eps, evs] = await Promise.all([
+      api('GET', '/api/portal/endpoints'),
+      api('GET', '/api/portal/events'),
+    ]);
+    renderEndpoints(eps.endpoints || []);
+    renderEvents(evs.events || []);
+  } catch (e) {
+    showBanner(e.message, true);
+  }
+}
+
+function renderEndpoints(list) {
+  document.getElementById('ep-count').textContent = list.length;
+  const el = document.getElementById('ep-list');
+  if (!list.length) {
+    el.innerHTML = '<div class="sub">No endpoints configured yet. Add one above to start receiving signed webhooks.</div>';
+    return;
+  }
+  el.innerHTML = list.map(ep => {
+    const state = ep.auto_disabled ? '<span class="pill bad">AUTO-DISABLED</span>'
+      : (ep.active ? '<span class="pill ok">ACTIVE</span>' : '<span class="pill warn">PAUSED</span>');
+    const topics = (ep.event_types && ep.event_types.length) ? ep.event_types.join(', ') : '* (all events)';
+    const rate = ep.delivery_rate_per_sec > 0 ? (ep.delivery_rate_per_sec + ' req/s cap') : 'unthrottled';
+    return `<div class="ep-item">
+      <div class="ep-top">
+        <div>
+          <div class="ep-url">${escapeHtml((ep.targets || []).join(', '))}</div>
+          <div class="sub" style="margin-top:3px;">slug=${escapeHtml(ep.slug)} · topics=[${escapeHtml(topics)}] · ${escapeHtml(rate)} · CB=${escapeHtml(ep.circuit?.state || 'CLOSED')}</div>
+        </div>
+        <div class="row">
+          ${state}
+          ${canWrite ? `
+            <button class="sec" onclick="testEp('${encodeURIComponent(ep.slug)}')">Send Test</button>
+            <button class="sec" onclick="rotateSecret('${encodeURIComponent(ep.slug)}')">Rotate Secret</button>
+            <button class="sec" onclick="toggleEp('${encodeURIComponent(ep.slug)}')">${ep.active ? 'Pause' : 'Resume'}</button>
+            <button class="danger" onclick="deleteEp('${encodeURIComponent(ep.slug)}')">Delete</button>
+          ` : ''}
+        </div>
+      </div>
+      ${ep.signing_secret_preview ? `<div class="secret-box"><span>Signing Secret: ${escapeHtml(ep.signing_secret_preview)}</span><span class="sub">Standard Webhooks v1</span></div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function renderEvents(list) {
+  document.getElementById('ev-count').textContent = list.length;
+  const body = document.getElementById('ev-body');
+  if (!list.length) {
+    body.innerHTML = '<tr><td colspan="6" class="sub">No deliveries recorded for this tenant yet.</td></tr>';
+    return;
+  }
+  body.innerHTML = list.slice(0, 50).map(ev => {
+    const last = (ev.attempts && ev.attempts.length) ? ev.attempts[ev.attempts.length - 1] : null;
+    const lastTxt = last ? `${last.status} (${last.status_code || 'err'}, ${last.latency_ms}ms)` : 'queued';
+    const cls = ev.delivery_state === 'DELIVERED' ? 'ok' : (ev.delivery_state === 'DLQ' ? 'bad' : 'warn');
+    return `<tr>
+      <td>${escapeHtml((ev.received_at || '').slice(11, 19))}</td>
+      <td>${escapeHtml(ev.id.slice(0, 12))}</td>
+      <td>${escapeHtml(ev.slug)}</td>
+      <td><span class="pill ${cls}">${escapeHtml(ev.delivery_state)}</span></td>
+      <td>${escapeHtml(lastTxt)}</td>
+      <td>${canWrite ? `<button class="sec" onclick="replayEv('${encodeURIComponent(ev.id)}')">Replay</button>` : '—'}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function createEndpoint() {
+  const url = document.getElementById('f-url').value.trim();
+  const eventsRaw = document.getElementById('f-events').value.trim();
+  const rate = Number(document.getElementById('f-rate').value || 0);
+  if (!url) return showBanner('Please enter a destination URL.', true);
+  const event_types = eventsRaw ? eventsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+  try {
+    const res = await api('POST', '/api/portal/endpoints', { target_url: url, event_types, delivery_rate_per_sec: rate });
+    showBanner(`Created endpoint "${res.slug}". Signing secret (copy now): ${res.outbound_signing_secret}`, false);
+    document.getElementById('f-url').value = '';
+    await refreshAll();
+  } catch (e) { showBanner(e.message, true); }
+}
+
+async function testEp(slug) {
+  try {
+    const res = await api('POST', `/api/portal/endpoints/${slug}/test`);
+    showBanner(`Test event queued (delivery_id=${res.delivery_id}).`, false);
+    setTimeout(refreshAll, 500);
+  } catch (e) { showBanner(e.message, true); }
+}
+
+async function rotateSecret(slug) {
+  try {
+    const res = await api('POST', `/api/portal/endpoints/${slug}/rotate-secret`);
+    showBanner(`Rotated signing secret for "${decodeURIComponent(slug)}": ${res.outbound_signing_secret}`, false);
+    await refreshAll();
+  } catch (e) { showBanner(e.message, true); }
+}
+
+async function toggleEp(slug) {
+  try {
+    await api('POST', `/api/portal/endpoints/${slug}/toggle`);
+    await refreshAll();
+  } catch (e) { showBanner(e.message, true); }
+}
+
+async function deleteEp(slug) {
+  try {
+    await api('DELETE', `/api/portal/endpoints/${slug}`);
+    showBanner(`Deleted endpoint "${decodeURIComponent(slug)}".`, false);
+    await refreshAll();
+  } catch (e) { showBanner(e.message, true); }
+}
+
+async function replayEv(id) {
+  try {
+    await api('POST', `/api/portal/events/${id}/replay`);
+    showBanner(`Replayed delivery ${decodeURIComponent(id).slice(0, 12)}.`, false);
+    await refreshAll();
+  } catch (e) { showBanner(e.message, true); }
+}
+
+function escapeHtml(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+init();
+</script>
+</body>
+</html>

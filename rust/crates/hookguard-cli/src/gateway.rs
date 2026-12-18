@@ -1,14 +1,22 @@
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use chrono::Utc;
 use hookguard_core::crypto::{OutboundSigner, Provider, Verifier, VerifyResult};
 use hookguard_core::filter::{CompiledFilter, FilterRules, EVENT_TYPE_HEADERS};
 use hookguard_core::guard::{
-    diagnose_failure, scan_body_dedupe_key, CircuitBreaker, CircuitSnapshot, DedupeCache,
-    DlqDiagnosis, TokenBucket, DEDUPE_HEADER_KEYS,
+    diagnose_failure, scan_body_dedupe_key, CircuitBreaker, CircuitSnapshot, ConcurrencyCap,
+    DedupeCache, DlqDiagnosis, TokenBucket, DEDUPE_HEADER_KEYS,
+};
+use hookguard_core::otel::{OtlpTracer, TraceContext};
+use hookguard_core::portal::{PortalClaims, PortalTokenSigner};
+use hookguard_core::sinks::{
+    build_signed_sqs_request, deliver_file_ndjson, deliver_nats, deliver_redis_stream,
+    format_discord_sink_body, format_slack_sink_body, validate_sink_target, SinkKind,
 };
 use hookguard_core::ssrf::{resolve_and_check_addr, validate_outbound_url};
 use hookguard_core::transform::{TransformContext, TransformRules};
 use hookguard_core::wal::{RecordType, ShardedWal, SyncMode, WalOptions, WalStats};
-use hookguard_core::{fast_random_hex, fast_random_hex_into, now_unix_secs};
+use hookguard_core::{fast_random_hex, fast_random_hex_into, now_unix_nanos, now_unix_secs};
 use hookguard_edge::{
     verify_request_fast, AsyncBatchHandler, BatchHandler, CommitPermit, RequestView, Response,
     Server, ServerConfig, ServerHandle,
@@ -24,6 +32,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const INSPECTOR_HTML: &str = include_str!("inspector.html");
+const PORTAL_HTML: &str = include_str!("portal.html");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitOpsManifest {
@@ -62,11 +71,27 @@ pub struct GitOpsEndpoint {
     pub circuit_breaker_threshold: usize,
     #[serde(default)]
     pub circuit_breaker_cooldown_sec: u64,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default)]
+    pub delivery_rate_per_sec: f64,
+    #[serde(default)]
+    pub max_in_flight: usize,
+    #[serde(default)]
+    pub auto_disable_after: usize,
+    #[serde(default)]
+    pub retry_strategy: String,
+    #[serde(default)]
+    pub retry_base_delay_ms: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct RoutePolicy {
     pub slug: String,
+    pub tenant_id: String,
+    pub direction: String,
     pub targets: Vec<String>,
     pub provider: Provider,
     pub secret: String,
@@ -77,6 +102,11 @@ pub struct RoutePolicy {
     pub custom_headers: BTreeMap<String, String>,
     pub rate_limit_per_sec: f64,
     pub rate_limit_burst: usize,
+    pub delivery_rate_per_sec: f64,
+    pub max_in_flight: usize,
+    pub auto_disable_after: usize,
+    pub retry_strategy: String,
+    pub retry_base_delay_ms: u64,
     pub cb_threshold: usize,
     pub cb_cooldown_sec: u64,
     pub max_retries: usize,
@@ -90,7 +120,11 @@ struct CompiledRoute {
     outbound_signer: OutboundSigner,
     filter: Option<CompiledFilter>,
     limiter: Option<TokenBucket>,
+    pacer: Option<Arc<TokenBucket>>,
+    concurrency: Option<Arc<ConcurrencyCap>>,
     breaker: Arc<CircuitBreaker>,
+    auto_disabled: Arc<AtomicBool>,
+    consecutive_dlq: Arc<AtomicI64>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +145,10 @@ pub struct GatewayConfig {
     pub dedupe_window_sec: i64,
     pub filter_event_types: Vec<String>,
     pub alert_webhook_url: String,
+    pub otlp_endpoint: String,
+    pub publish_api_key: String,
+    pub portal_secret: String,
+    pub portal_admin_key: String,
     pub wal_dir: Option<PathBuf>,
     pub wal_sync_mode: SyncMode,
     pub wal_shards: usize,
@@ -141,6 +179,10 @@ impl Default for GatewayConfig {
             dedupe_window_sec: 0,
             filter_event_types: Vec::new(),
             alert_webhook_url: String::new(),
+            otlp_endpoint: String::new(),
+            publish_api_key: String::new(),
+            portal_secret: String::new(),
+            portal_admin_key: String::new(),
             wal_dir: None,
             wal_sync_mode: SyncMode::GroupCommit,
             wal_shards: 0,
@@ -181,6 +223,14 @@ pub struct CapturedEvent {
     pub path: String,
     #[serde(default)]
     pub slug: String,
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub event_type: String,
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub traceparent: String,
     pub headers: BTreeMap<String, Vec<String>>,
     pub payload: String,
     pub payload_bytes: usize,
@@ -205,6 +255,24 @@ struct DlqEntry {
     entered_at: String,
 }
 
+struct DeliveryParams {
+    targets: Vec<String>,
+    signer: OutboundSigner,
+    transform: Option<TransformRules>,
+    provider: Provider,
+    custom_headers: BTreeMap<String, String>,
+    breaker: Arc<CircuitBreaker>,
+    pacer: Option<Arc<TokenBucket>>,
+    concurrency: Option<Arc<ConcurrencyCap>>,
+    auto_disabled: Option<Arc<AtomicBool>>,
+    consecutive_dlq: Option<Arc<AtomicI64>>,
+    auto_disable_after: usize,
+    retry_strategy: String,
+    retry_base_delay_ms: u64,
+    max_retries: usize,
+    timeout_ms: u64,
+}
+
 struct DeliveryJob {
     event_id: String,
     ev: CapturedEvent,
@@ -214,6 +282,13 @@ struct DeliveryJob {
     provider: Provider,
     custom_headers: BTreeMap<String, String>,
     breaker: Arc<CircuitBreaker>,
+    pacer: Option<Arc<TokenBucket>>,
+    concurrency: Option<Arc<ConcurrencyCap>>,
+    auto_disabled: Option<Arc<AtomicBool>>,
+    consecutive_dlq: Option<Arc<AtomicI64>>,
+    auto_disable_after: usize,
+    retry_strategy: String,
+    retry_base_delay_ms: u64,
     max_retries: usize,
     timeout_ms: u64,
     is_replay: bool,
@@ -314,6 +389,8 @@ pub struct Gateway {
     workers: Mutex<Vec<JoinHandle<()>>>,
     alert_cooldown: Mutex<HashMap<String, Instant>>,
     agent: ureq::Agent,
+    tracer: Option<Arc<OtlpTracer>>,
+    portal_signer: PortalTokenSigner,
 
     // Live atomic metrics
     pub recovered_pending: AtomicI64,
@@ -323,6 +400,8 @@ pub struct Gateway {
     pub webhooks_rate_limited: AtomicI64,
     pub webhooks_deduplicated: AtomicI64,
     pub webhooks_filtered: AtomicI64,
+    pub outbound_published: AtomicI64,
+    pub endpoints_auto_disabled: AtomicI64,
     pub deliveries_success: AtomicI64,
     pub deliveries_failed: AtomicI64,
     pub deliveries_dlq: AtomicI64,
@@ -357,6 +436,12 @@ pub fn load_manifest_file(path: &PathBuf, default_max_retries: usize) -> Result<
             slug.clone(),
             RoutePolicy {
                 slug,
+                tenant_id: ep.tenant_id.trim().to_owned(),
+                direction: if ep.direction.trim().is_empty() {
+                    "inbound".to_owned()
+                } else {
+                    ep.direction.trim().to_ascii_lowercase()
+                },
                 targets,
                 provider,
                 secret: ep.ingress_hmac_secret.trim().to_owned(),
@@ -367,6 +452,19 @@ pub fn load_manifest_file(path: &PathBuf, default_max_retries: usize) -> Result<
                 custom_headers: ep.custom_headers,
                 rate_limit_per_sec: ep.rate_limit_per_sec,
                 rate_limit_burst: ep.rate_limit_burst,
+                delivery_rate_per_sec: ep.delivery_rate_per_sec,
+                max_in_flight: ep.max_in_flight,
+                auto_disable_after: ep.auto_disable_after,
+                retry_strategy: if ep.retry_strategy.trim().is_empty() {
+                    "exponential".to_owned()
+                } else {
+                    ep.retry_strategy.trim().to_ascii_lowercase()
+                },
+                retry_base_delay_ms: if ep.retry_base_delay_ms > 0 {
+                    ep.retry_base_delay_ms
+                } else {
+                    1000
+                },
                 cb_threshold: if ep.circuit_breaker_threshold > 0 {
                     ep.circuit_breaker_threshold
                 } else {
@@ -443,6 +541,30 @@ impl Gateway {
             .timeout_write(Duration::from_secs(10))
             .build();
 
+        let tracer = if !cfg.otlp_endpoint.trim().is_empty() {
+            let otlp_agent = agent.clone();
+            Some(OtlpTracer::spawn(
+                cfg.otlp_endpoint.trim().to_owned(),
+                "hookguard".to_owned(),
+                env!("CARGO_PKG_VERSION").to_owned(),
+                Arc::new(move |url, body| {
+                    let _ = otlp_agent
+                        .post(url)
+                        .set("Content-Type", "application/json")
+                        .send_bytes(&body);
+                }),
+            ))
+        } else {
+            None
+        };
+
+        let portal_key_bytes = if !cfg.portal_secret.trim().is_empty() {
+            cfg.portal_secret.trim().as_bytes().to_vec()
+        } else {
+            fast_random_hex(32).into_bytes()
+        };
+        let portal_signer = PortalTokenSigner::new(&portal_key_bytes);
+
         let compiled = compile_routes(&cfg, &default_verifier, &default_signer, &default_filter);
 
         let gw = Arc::new(Self {
@@ -460,6 +582,8 @@ impl Gateway {
             workers: Mutex::new(Vec::new()),
             alert_cooldown: Mutex::new(HashMap::new()),
             agent,
+            tracer,
+            portal_signer,
             recovered_pending: AtomicI64::new(0),
             config_reloads: AtomicI64::new(0),
             webhooks_accepted: AtomicI64::new(0),
@@ -467,6 +591,8 @@ impl Gateway {
             webhooks_rate_limited: AtomicI64::new(0),
             webhooks_deduplicated: AtomicI64::new(0),
             webhooks_filtered: AtomicI64::new(0),
+            outbound_published: AtomicI64::new(0),
+            endpoints_auto_disabled: AtomicI64::new(0),
             deliveries_success: AtomicI64::new(0),
             deliveries_failed: AtomicI64::new(0),
             deliveries_dlq: AtomicI64::new(0),
@@ -587,23 +713,29 @@ impl Gateway {
             let routes = gw.routes.read().unwrap().clone();
             let mut enqueued = 0i64;
             for ev in pending_to_deliver {
-                let (targets, signer, transform, prov, custom_hdrs, breaker, max_retries, timeout_ms) =
-                    gw.resolve_delivery_params(&routes, &ev.slug);
-                if targets.is_empty() {
+                let p = gw.resolve_delivery_params(&routes, &ev.slug);
+                if p.targets.is_empty() {
                     continue;
                 }
                 enqueued += 1;
                 gw.jobs.push(DeliveryJob {
                     event_id: ev.id.clone(),
                     ev,
-                    targets,
-                    signer,
-                    transform,
-                    provider: prov,
-                    custom_headers: custom_hdrs,
-                    breaker,
-                    max_retries,
-                    timeout_ms,
+                    targets: p.targets,
+                    signer: p.signer,
+                    transform: p.transform,
+                    provider: p.provider,
+                    custom_headers: p.custom_headers,
+                    breaker: p.breaker,
+                    pacer: p.pacer,
+                    concurrency: p.concurrency,
+                    auto_disabled: p.auto_disabled,
+                    consecutive_dlq: p.consecutive_dlq,
+                    auto_disable_after: p.auto_disable_after,
+                    retry_strategy: p.retry_strategy,
+                    retry_base_delay_ms: p.retry_base_delay_ms,
+                    max_retries: p.max_retries,
+                    timeout_ms: p.timeout_ms,
                     is_replay: false,
                 });
             }
@@ -641,6 +773,9 @@ impl Gateway {
         let handles: Vec<JoinHandle<()>> = self.workers.lock().unwrap().drain(..).collect();
         for h in handles {
             let _ = h.join();
+        }
+        if let Some(ref t) = self.tracer {
+            t.close();
         }
         if let Some(ref w) = self.wal {
             w.close();
@@ -682,43 +817,48 @@ impl Gateway {
         &self,
         routes: &HashMap<String, CompiledRoute>,
         slug: &str,
-    ) -> (
-        Vec<String>,
-        OutboundSigner,
-        Option<TransformRules>,
-        Provider,
-        BTreeMap<String, String>,
-        Arc<CircuitBreaker>,
-        usize,
-        u64,
-    ) {
+    ) -> DeliveryParams {
         if let Some(rt) = routes.get(slug) {
             let targets = if !rt.policy.targets.is_empty() {
                 rt.policy.targets.clone()
             } else {
                 self.cfg.forward_urls.clone()
             };
-            return (
+            return DeliveryParams {
                 targets,
-                rt.outbound_signer.clone(),
-                rt.policy.transform_rules.clone(),
-                rt.policy.provider,
-                rt.policy.custom_headers.clone(),
-                Arc::clone(&rt.breaker),
-                rt.policy.max_retries,
-                rt.policy.timeout_ms,
-            );
+                signer: rt.outbound_signer.clone(),
+                transform: rt.policy.transform_rules.clone(),
+                provider: rt.policy.provider,
+                custom_headers: rt.policy.custom_headers.clone(),
+                breaker: Arc::clone(&rt.breaker),
+                pacer: rt.pacer.clone(),
+                concurrency: rt.concurrency.clone(),
+                auto_disabled: Some(Arc::clone(&rt.auto_disabled)),
+                consecutive_dlq: Some(Arc::clone(&rt.consecutive_dlq)),
+                auto_disable_after: rt.policy.auto_disable_after,
+                retry_strategy: rt.policy.retry_strategy.clone(),
+                retry_base_delay_ms: rt.policy.retry_base_delay_ms,
+                max_retries: rt.policy.max_retries,
+                timeout_ms: rt.policy.timeout_ms,
+            };
         }
-        (
-            self.cfg.forward_urls.clone(),
-            self.default_signer.clone(),
-            None,
-            self.cfg.provider,
-            BTreeMap::new(),
-            Arc::clone(&self.default_breaker),
-            self.cfg.max_retries,
-            0,
-        )
+        DeliveryParams {
+            targets: self.cfg.forward_urls.clone(),
+            signer: self.default_signer.clone(),
+            transform: None,
+            provider: self.cfg.provider,
+            custom_headers: BTreeMap::new(),
+            breaker: Arc::clone(&self.default_breaker),
+            pacer: None,
+            concurrency: None,
+            auto_disabled: None,
+            consecutive_dlq: None,
+            auto_disable_after: 0,
+            retry_strategy: "exponential".to_owned(),
+            retry_base_delay_ms: 1000,
+            max_retries: self.cfg.max_retries,
+            timeout_ms: 0,
+        }
     }
 
     fn handle_ingress_batch(
@@ -753,6 +893,10 @@ impl Gateway {
                 );
                 continue;
             }
+            if req.is_method(b"POST") && (path == "/o/publish" || path == "/api/publish") {
+                self.handle_outbound_publish(req, &mut resps[i]);
+                continue;
+            }
 
             let slug = extract_slug(path);
             let route = routes.get(slug);
@@ -762,7 +906,7 @@ impl Gateway {
                 continue;
             }
             if let Some(rt) = route {
-                if !rt.policy.active {
+                if !rt.policy.active || rt.auto_disabled.load(Ordering::Relaxed) {
                     self.webhooks_rejected.fetch_add(1, Ordering::Relaxed);
                     resps[i].set_static(410, br#"{"error":"endpoint_inactive"}"#);
                     continue;
@@ -1128,26 +1272,39 @@ impl Gateway {
             );
         }
 
-        let (targets, signer, transform, prov, custom_hdrs, breaker, max_retries, timeout_ms) =
-            self.resolve_delivery_params(routes, &slug);
-        if !targets.is_empty() {
+        let p = self.resolve_delivery_params(routes, &slug);
+        if !p.targets.is_empty() {
             self.jobs.push(DeliveryJob {
                 event_id: ev_id,
                 ev,
-                targets,
-                signer,
-                transform,
-                provider: prov,
-                custom_headers: custom_hdrs,
-                breaker,
-                max_retries,
-                timeout_ms,
+                targets: p.targets,
+                signer: p.signer,
+                transform: p.transform,
+                provider: p.provider,
+                custom_headers: p.custom_headers,
+                breaker: p.breaker,
+                pacer: p.pacer,
+                concurrency: p.concurrency,
+                auto_disabled: p.auto_disabled,
+                consecutive_dlq: p.consecutive_dlq,
+                auto_disable_after: p.auto_disable_after,
+                retry_strategy: p.retry_strategy,
+                retry_base_delay_ms: p.retry_base_delay_ms,
+                max_retries: p.max_retries,
+                timeout_ms: p.timeout_ms,
                 is_replay: false,
             });
         }
     }
 
     fn deliver_job(&self, job: DeliveryJob) {
+        // Per-endpoint max_in_flight concurrency semaphore + smooth outbound rate pacing
+        // (protects fragile downstream databases from Black Friday webhook spikes).
+        let _conc_guard = job.concurrency.as_ref().map(|c| c.acquire());
+        if let Some(ref pacer) = job.pacer {
+            pacer.wait_and_take();
+        }
+
         let max_attempts = (1 + job.max_retries).max(1);
         let mut all_ok = true;
         let mut last_fail: Option<Attempt> = None;
@@ -1173,7 +1330,7 @@ impl Gateway {
                     break;
                 }
 
-                let res = self.forward_one(
+                let (res, retry_after_sec) = self.forward_one(
                     &job.ev,
                     target_url,
                     &job.signer,
@@ -1186,6 +1343,9 @@ impl Gateway {
                 self.record_attempt(&job.event_id, res.clone());
                 if res.status == "SUCCESS" {
                     job.breaker.record_success();
+                    if let Some(ref cdlq) = job.consecutive_dlq {
+                        cdlq.store(0, Ordering::Relaxed);
+                    }
                     self.deliveries_success.fetch_add(1, Ordering::Relaxed);
                     delivered = true;
                     break;
@@ -1207,13 +1367,42 @@ impl Gateway {
                 if attempt_idx + 1 == max_attempts {
                     break;
                 }
-                let backoff_sec = (1u64 << attempt_idx).min(8);
-                thread::sleep(Duration::from_secs(backoff_sec));
+                let wait_ms = if let Some(ra_sec) = retry_after_sec {
+                    (ra_sec.clamp(1, 30)) * 1000
+                } else {
+                    let base = job.retry_base_delay_ms.clamp(50, 10_000);
+                    if job.retry_strategy == "linear" {
+                        base.saturating_mul((attempt_idx + 1) as u64).min(15_000)
+                    } else {
+                        base.saturating_mul(1u64 << attempt_idx.min(4)).min(15_000)
+                    }
+                };
+                thread::sleep(Duration::from_millis(wait_ms));
             }
 
             if !delivered {
                 all_ok = false;
                 self.deliveries_dlq.fetch_add(1, Ordering::Relaxed);
+
+                // Poison-endpoint auto-disable (like Svix $490/mo — prevents dead customer
+                // webhooks from saturating delivery queues indefinitely).
+                if job.auto_disable_after > 0 {
+                    if let (Some(ref cdlq), Some(ref ad)) = (&job.consecutive_dlq, &job.auto_disabled) {
+                        let c = cdlq.fetch_add(1, Ordering::Relaxed) + 1;
+                        if (c as usize) >= job.auto_disable_after && !ad.swap(true, Ordering::SeqCst) {
+                            self.endpoints_auto_disabled.fetch_add(1, Ordering::Relaxed);
+                            self.send_alert_async(
+                                &format!("autodisable:{}", job.ev.slug),
+                                &format!("Endpoint AUTO-DISABLED: {}", job.ev.slug),
+                                &format!(
+                                    "Disabled after {} consecutive DLQ failures on {}",
+                                    c, target_url
+                                ),
+                            );
+                        }
+                    }
+                }
+
                 let lf = last_fail.as_ref();
                 let mut hist = self.history.write().unwrap();
                 let ev_snap = if let Some(ev) = hist.events.get_mut(&job.event_id) {
@@ -1316,41 +1505,12 @@ impl Gateway {
         custom_headers: &BTreeMap<String, String>,
         timeout_ms: u64,
         is_replay: bool,
-    ) -> Attempt {
+    ) -> (Attempt, Option<u64>) {
         let delivery_id = fast_random_hex(12);
         let allow_local = !self.cfg.strict_ssrf;
-        if let Err(err) = validate_outbound_url(target_url, allow_local) {
-            return Attempt {
-                id: delivery_id,
-                target_url: target_url.to_owned(),
-                status: "FAILED".into(),
-                status_code: 0,
-                latency_ms: 0,
-                response_body: String::new(),
-                error: err,
-                is_replay,
-                at: Utc::now().to_rfc3339(),
-            };
-        }
-
-        // DNS-rebinding SSRF check before opening the TCP socket.
-        if !allow_local {
-            if let Some((host, port)) = extract_host_port(target_url) {
-                if let Err(err) = resolve_and_check_addr(&host, port, false) {
-                    return Attempt {
-                        id: delivery_id,
-                        target_url: target_url.to_owned(),
-                        status: "FAILED".into(),
-                        status_code: 0,
-                        latency_ms: 0,
-                        response_body: String::new(),
-                        error: err,
-                        is_replay,
-                        at: Utc::now().to_rfc3339(),
-                    };
-                }
-            }
-        }
+        let sink_kind = SinkKind::classify(target_url);
+        let span_start_ns = now_unix_nanos();
+        let trace_ctx = TraceContext::from_traceparent_or_new(&ev.traceparent).child_span();
 
         let outbound_payload = match transform {
             Some(tr) if !tr.is_empty() => tr.apply(
@@ -1364,96 +1524,498 @@ impl Gateway {
             _ => ev.payload.as_bytes().to_vec(),
         };
 
-        let mut req = self.agent.request(&ev.method, target_url);
-        if (500..=30_000).contains(&timeout_ms) {
-            req = req.timeout(Duration::from_millis(timeout_ms));
-        }
-
-        for (k, vals) in &ev.headers {
-            let lk = k.to_ascii_lowercase();
-            if lk == "host" || lk == "content-length" || lk == "connection" {
-                continue;
-            }
-            for v in vals {
-                req = req.set(k, v);
-            }
-        }
-        for (k, v) in custom_headers {
-            if !k.trim().is_empty() {
-                req = req.set(k, v);
-            }
-        }
-        req = req
-            .set("X-Hookguard-Delivery", &delivery_id)
-            .set("X-Hookguard-Event", &ev.id);
-        if is_replay {
-            req = req.set("X-Hookguard-Replay", "true");
-        }
-        if signer.enabled() {
-            if let Some(hdrs) = signer.sign_headers(&delivery_id, &outbound_payload, now_unix_secs())
-            {
-                for (k, v) in hdrs {
-                    req = req.set(&k, &v);
-                }
-            }
-        }
-
-        let t0 = Instant::now();
-        let result = if ev.method == "GET" || ev.method == "HEAD" {
-            req.call()
+        let event_type = if !ev.event_type.is_empty() {
+            ev.event_type.as_str()
         } else {
-            req.send_bytes(&outbound_payload)
+            "webhook.event"
         };
-        let latency_ms = t0.elapsed().as_millis() as u64;
+        let sink_timeout = Duration::from_millis(timeout_ms.clamp(1000, 30_000));
 
-        match result {
-            Ok(resp) => {
-                let code = resp.status();
-                let body = resp.into_string().unwrap_or_default();
-                let truncated: String = body.chars().take(2048).collect();
-                Attempt {
-                    id: delivery_id,
-                    target_url: target_url.to_owned(),
-                    status: if (200..300).contains(&code) {
-                        "SUCCESS".into()
+        // Non-HTTP Event Destination Sinks (Redis Streams, NATS, AWS SQS SigV4, File NDJSON, Slack, Discord).
+        let (attempt, retry_after) = match sink_kind {
+            SinkKind::RedisStream => {
+                let t0 = Instant::now();
+                match deliver_redis_stream(
+                    target_url,
+                    &ev.id,
+                    &ev.slug,
+                    event_type,
+                    &outbound_payload,
+                    allow_local,
+                    sink_timeout,
+                ) {
+                    Ok(info) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "SUCCESS".into(),
+                            status_code: 200,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            response_body: info,
+                            error: String::new(),
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                    Err(e) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            response_body: String::new(),
+                            error: e,
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                }
+            }
+            SinkKind::Nats => {
+                let t0 = Instant::now();
+                match deliver_nats(target_url, &ev.slug, &outbound_payload, allow_local, sink_timeout)
+                {
+                    Ok(info) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "SUCCESS".into(),
+                            status_code: 200,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            response_body: info,
+                            error: String::new(),
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                    Err(e) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            response_body: String::new(),
+                            error: e,
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                }
+            }
+            SinkKind::FileNdjson => {
+                let t0 = Instant::now();
+                match deliver_file_ndjson(
+                    target_url,
+                    &ev.id,
+                    &ev.slug,
+                    event_type,
+                    &outbound_payload,
+                    allow_local,
+                ) {
+                    Ok(info) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "SUCCESS".into(),
+                            status_code: 200,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            response_body: info,
+                            error: String::new(),
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                    Err(e) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            response_body: String::new(),
+                            error: e,
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                }
+            }
+            SinkKind::AwsSqs => {
+                let ak = std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_default();
+                let sk = std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_default();
+                let st = std::env::var("AWS_SESSION_TOKEN").ok();
+                let t0 = Instant::now();
+                match build_signed_sqs_request(
+                    target_url,
+                    &outbound_payload,
+                    &ak,
+                    &sk,
+                    st.as_deref(),
+                    now_unix_secs(),
+                ) {
+                    Ok(signed_sqs) => {
+                        if let Err(err) = validate_outbound_url(&signed_sqs.url, allow_local) {
+                            (
+                                Attempt {
+                                    id: delivery_id,
+                                    target_url: target_url.to_owned(),
+                                    status: "FAILED".into(),
+                                    status_code: 0,
+                                    latency_ms: 0,
+                                    response_body: String::new(),
+                                    error: err,
+                                    is_replay,
+                                    at: Utc::now().to_rfc3339(),
+                                },
+                                None,
+                            )
+                        } else {
+                            let mut r = self.agent.post(&signed_sqs.url).timeout(sink_timeout);
+                            for (k, v) in &signed_sqs.headers {
+                                if !k.eq_ignore_ascii_case("host") {
+                                    r = r.set(k, v);
+                                }
+                            }
+                            match r.send_bytes(&signed_sqs.body) {
+                                Ok(resp) => {
+                                    let code = resp.status();
+                                    let body: String = resp.into_string().unwrap_or_default().chars().take(1024).collect();
+                                    (
+                                        Attempt {
+                                            id: delivery_id,
+                                            target_url: target_url.to_owned(),
+                                            status: if (200..300).contains(&code) { "SUCCESS".into() } else { "FAILED".into() },
+                                            status_code: code,
+                                            latency_ms: t0.elapsed().as_millis() as u64,
+                                            response_body: body,
+                                            error: String::new(),
+                                            is_replay,
+                                            at: Utc::now().to_rfc3339(),
+                                        },
+                                        None,
+                                    )
+                                }
+                                Err(ureq::Error::Status(code, resp)) => {
+                                    let body: String = resp.into_string().unwrap_or_default().chars().take(1024).collect();
+                                    (
+                                        Attempt {
+                                            id: delivery_id,
+                                            target_url: target_url.to_owned(),
+                                            status: "FAILED".into(),
+                                            status_code: code,
+                                            latency_ms: t0.elapsed().as_millis() as u64,
+                                            response_body: body,
+                                            error: format!("SQS HTTP {code}"),
+                                            is_replay,
+                                            at: Utc::now().to_rfc3339(),
+                                        },
+                                        None,
+                                    )
+                                }
+                                Err(e) => (
+                                    Attempt {
+                                        id: delivery_id,
+                                        target_url: target_url.to_owned(),
+                                        status: "FAILED".into(),
+                                        status_code: 0,
+                                        latency_ms: t0.elapsed().as_millis() as u64,
+                                        response_body: String::new(),
+                                        error: e.to_string(),
+                                        is_replay,
+                                        at: Utc::now().to_rfc3339(),
+                                    },
+                                    None,
+                                ),
+                            }
+                        }
+                    }
+                    Err(e) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: 0,
+                            response_body: String::new(),
+                            error: e,
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                }
+            }
+            SinkKind::Slack | SinkKind::Discord => {
+                let raw_rest = target_url
+                    .strip_prefix("slack://")
+                    .or_else(|| target_url.strip_prefix("discord://"))
+                    .unwrap_or(target_url);
+                let http_url = if raw_rest.starts_with("http://") || raw_rest.starts_with("https://") {
+                    raw_rest.to_owned()
+                } else {
+                    format!("https://{raw_rest}")
+                };
+                if let Err(err) = validate_outbound_url(&http_url, allow_local) {
+                    (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: 0,
+                            response_body: String::new(),
+                            error: err,
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    )
+                } else {
+                    let body_bytes = if sink_kind == SinkKind::Slack {
+                        format_slack_sink_body(&ev.slug, &ev.id, event_type, &outbound_payload)
                     } else {
-                        "FAILED".into()
-                    },
-                    status_code: code,
-                    latency_ms,
-                    response_body: truncated,
-                    error: String::new(),
-                    is_replay,
-                    at: Utc::now().to_rfc3339(),
+                        format_discord_sink_body(&ev.slug, &ev.id, event_type, &outbound_payload)
+                    };
+                    let t0 = Instant::now();
+                    match self
+                        .agent
+                        .post(&http_url)
+                        .timeout(sink_timeout)
+                        .set("Content-Type", "application/json")
+                        .send_bytes(&body_bytes)
+                    {
+                        Ok(resp) => {
+                            let code = resp.status();
+                            let body: String = resp.into_string().unwrap_or_default().chars().take(1024).collect();
+                            (
+                                Attempt {
+                                    id: delivery_id,
+                                    target_url: target_url.to_owned(),
+                                    status: if (200..300).contains(&code) { "SUCCESS".into() } else { "FAILED".into() },
+                                    status_code: code,
+                                    latency_ms: t0.elapsed().as_millis() as u64,
+                                    response_body: body,
+                                    error: String::new(),
+                                    is_replay,
+                                    at: Utc::now().to_rfc3339(),
+                                },
+                                None,
+                            )
+                        }
+                        Err(ureq::Error::Status(code, resp)) => {
+                            let ra = parse_retry_after_secs(resp.header("Retry-After"));
+                            let body: String = resp.into_string().unwrap_or_default().chars().take(1024).collect();
+                            (
+                                Attempt {
+                                    id: delivery_id,
+                                    target_url: target_url.to_owned(),
+                                    status: "FAILED".into(),
+                                    status_code: code,
+                                    latency_ms: t0.elapsed().as_millis() as u64,
+                                    response_body: body,
+                                    error: format!("HTTP {code}"),
+                                    is_replay,
+                                    at: Utc::now().to_rfc3339(),
+                                },
+                                ra,
+                            )
+                        }
+                        Err(e) => (
+                            Attempt {
+                                id: delivery_id,
+                                target_url: target_url.to_owned(),
+                                status: "FAILED".into(),
+                                status_code: 0,
+                                latency_ms: t0.elapsed().as_millis() as u64,
+                                response_body: String::new(),
+                                error: e.to_string(),
+                                is_replay,
+                                at: Utc::now().to_rfc3339(),
+                            },
+                            None,
+                        ),
+                    }
                 }
             }
-            Err(ureq::Error::Status(code, resp)) => {
-                let body = resp.into_string().unwrap_or_default();
-                let truncated: String = body.chars().take(2048).collect();
-                Attempt {
-                    id: delivery_id,
-                    target_url: target_url.to_owned(),
-                    status: "FAILED".into(),
-                    status_code: code,
-                    latency_ms,
-                    response_body: truncated,
-                    error: format!("HTTP {code}"),
-                    is_replay,
-                    at: Utc::now().to_rfc3339(),
+            SinkKind::Http => {
+                if let Err(err) = validate_outbound_url(target_url, allow_local) {
+                    (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: 0,
+                            response_body: String::new(),
+                            error: err,
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    )
+                } else if !allow_local
+                    && extract_host_port(target_url)
+                        .and_then(|(h, p)| resolve_and_check_addr(&h, p, false).err())
+                        .is_some()
+                {
+                    (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: 0,
+                            response_body: String::new(),
+                            error: "SSRF DNS guard blocked resolved private IP".into(),
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    )
+                } else {
+                    let mut req = self.agent.request(&ev.method, target_url);
+                    if (500..=30_000).contains(&timeout_ms) {
+                        req = req.timeout(Duration::from_millis(timeout_ms));
+                    }
+
+                    for (k, vals) in &ev.headers {
+                        let lk = k.to_ascii_lowercase();
+                        if lk == "host"
+                            || lk == "content-length"
+                            || lk == "connection"
+                            || lk == "traceparent"
+                        {
+                            continue;
+                        }
+                        for v in vals {
+                            req = req.set(k, v);
+                        }
+                    }
+                    for (k, v) in custom_headers {
+                        if !k.trim().is_empty() {
+                            req = req.set(k, v);
+                        }
+                    }
+                    req = req
+                        .set("X-Hookguard-Delivery", &delivery_id)
+                        .set("X-Hookguard-Event", &ev.id)
+                        .set("traceparent", &trace_ctx.to_traceparent());
+                    if !ev.tenant_id.is_empty() {
+                        req = req.set("X-Hookguard-Tenant", &ev.tenant_id);
+                    }
+                    if is_replay {
+                        req = req.set("X-Hookguard-Replay", "true");
+                    }
+                    if signer.enabled() {
+                        if let Some(hdrs) =
+                            signer.sign_headers(&delivery_id, &outbound_payload, now_unix_secs())
+                        {
+                            for (k, v) in hdrs {
+                                req = req.set(&k, &v);
+                            }
+                        }
+                    }
+
+                    let t0 = Instant::now();
+                    let result = if ev.method == "GET" || ev.method == "HEAD" {
+                        req.call()
+                    } else {
+                        req.send_bytes(&outbound_payload)
+                    };
+                    let latency_ms = t0.elapsed().as_millis() as u64;
+
+                    match result {
+                        Ok(resp) => {
+                            let code = resp.status();
+                            let body = resp.into_string().unwrap_or_default();
+                            let truncated: String = body.chars().take(2048).collect();
+                            (
+                                Attempt {
+                                    id: delivery_id,
+                                    target_url: target_url.to_owned(),
+                                    status: if (200..300).contains(&code) {
+                                        "SUCCESS".into()
+                                    } else {
+                                        "FAILED".into()
+                                    },
+                                    status_code: code,
+                                    latency_ms,
+                                    response_body: truncated,
+                                    error: String::new(),
+                                    is_replay,
+                                    at: Utc::now().to_rfc3339(),
+                                },
+                                None,
+                            )
+                        }
+                        Err(ureq::Error::Status(code, resp)) => {
+                            let ra = parse_retry_after_secs(resp.header("Retry-After"));
+                            let body = resp.into_string().unwrap_or_default();
+                            let truncated: String = body.chars().take(2048).collect();
+                            (
+                                Attempt {
+                                    id: delivery_id,
+                                    target_url: target_url.to_owned(),
+                                    status: "FAILED".into(),
+                                    status_code: code,
+                                    latency_ms,
+                                    response_body: truncated,
+                                    error: format!("HTTP {code}"),
+                                    is_replay,
+                                    at: Utc::now().to_rfc3339(),
+                                },
+                                ra,
+                            )
+                        }
+                        Err(e) => (
+                            Attempt {
+                                id: delivery_id,
+                                target_url: target_url.to_owned(),
+                                status: "FAILED".into(),
+                                status_code: 0,
+                                latency_ms,
+                                response_body: String::new(),
+                                error: e.to_string(),
+                                is_replay,
+                                at: Utc::now().to_rfc3339(),
+                            },
+                            None,
+                        ),
+                    }
                 }
             }
-            Err(e) => Attempt {
-                id: delivery_id,
-                target_url: target_url.to_owned(),
-                status: "FAILED".into(),
-                status_code: 0,
-                latency_ms,
-                response_body: String::new(),
-                error: e.to_string(),
-                is_replay,
-                at: Utc::now().to_rfc3339(),
-            },
+        };
+
+        if let Some(ref tr) = self.tracer {
+            tr.record_simple(
+                &trace_ctx,
+                "hookguard.deliver",
+                3,
+                span_start_ns,
+                attempt.status == "SUCCESS",
+                if attempt.error.is_empty() {
+                    &attempt.status
+                } else {
+                    &attempt.error
+                },
+                vec![
+                    ("hookguard.slug".into(), ev.slug.clone()),
+                    ("hookguard.tenant_id".into(), ev.tenant_id.clone()),
+                    ("hookguard.sink".into(), sink_kind.as_str().into()),
+                    ("http.status_code".into(), attempt.status_code.to_string()),
+                ],
+            );
         }
+
+        (attempt, retry_after)
     }
 
     fn send_alert_async(&self, key: &str, title: &str, detail: &str) {
@@ -1509,30 +2071,32 @@ impl Gateway {
             ev.payload = p;
         }
         let routes = self.routes.read().unwrap().clone();
-        let (mut targets, signer, transform, prov, custom_hdrs, breaker, _, timeout_ms) =
-            self.resolve_delivery_params(&routes, &ev.slug);
+        let mut p = self.resolve_delivery_params(&routes, &ev.slug);
         if let Some(t) = override_target {
             if !t.trim().is_empty() {
-                targets = vec![t.trim().to_owned()];
+                p.targets = vec![t.trim().to_owned()];
             }
         }
 
-        let mut results = Vec::with_capacity(targets.len());
-        let mut all_ok = !targets.is_empty();
-        for t in targets {
-            let res = self.forward_one(
+        let mut results = Vec::with_capacity(p.targets.len());
+        let mut all_ok = !p.targets.is_empty();
+        for t in p.targets {
+            let (res, _) = self.forward_one(
                 &ev,
                 &t,
-                &signer,
-                transform.as_ref(),
-                prov,
-                &custom_hdrs,
-                timeout_ms,
+                &p.signer,
+                p.transform.as_ref(),
+                p.provider,
+                &p.custom_headers,
+                p.timeout_ms,
                 true,
             );
             self.record_attempt(event_id, res.clone());
             if res.status == "SUCCESS" {
-                breaker.record_success();
+                p.breaker.record_success();
+                if let Some(ref cdlq) = p.consecutive_dlq {
+                    cdlq.store(0, Ordering::Relaxed);
+                }
                 self.deliveries_success.fetch_add(1, Ordering::Relaxed);
             } else {
                 all_ok = false;
@@ -1578,6 +2142,14 @@ impl Gateway {
             "hookguard_standalone_webhooks_total{{outcome=\"filtered\"}} {}\n",
             self.webhooks_filtered.load(Ordering::Relaxed)
         ));
+        s.push_str(&format!(
+            "hookguard_standalone_outbound_published_total {}\n",
+            self.outbound_published.load(Ordering::Relaxed)
+        ));
+        s.push_str(&format!(
+            "hookguard_standalone_endpoints_auto_disabled_total {}\n",
+            self.endpoints_auto_disabled.load(Ordering::Relaxed)
+        ));
         s.push_str("# HELP hookguard_standalone_deliveries_total Total outbound deliveries by outcome.\n");
         s.push_str("# TYPE hookguard_standalone_deliveries_total counter\n");
         s.push_str(&format!(
@@ -1618,6 +2190,18 @@ impl Gateway {
             ("GET", "/") => {
                 resp.set_dynamic(200, "text/html; charset=utf-8", INSPECTOR_HTML.as_bytes().to_vec());
             }
+            ("GET", "/portal") => {
+                resp.set_dynamic(200, "text/html; charset=utf-8", PORTAL_HTML.as_bytes().to_vec());
+            }
+            ("POST", "/api/publish") | ("POST", "/o/publish") => {
+                self.handle_outbound_publish(req, resp);
+            }
+            ("POST", "/api/portal-sessions") => {
+                self.handle_create_portal_session(req, resp);
+            }
+            (_, p) if p.starts_with("/api/portal/") => {
+                self.handle_portal_api(method, p, req, resp);
+            }
             ("GET", "/metrics") => {
                 resp.set_dynamic(
                     200,
@@ -1637,6 +2221,9 @@ impl Gateway {
                     "wal_enabled": self.wal.is_some(),
                     "wal_stats": self.wal_stats(),
                     "strict_ssrf": self.cfg.strict_ssrf,
+                    "otlp_enabled": self.tracer.is_some(),
+                    "portal_enabled": true,
+                    "bidirectional_waas": true,
                     "hot_reload_ready": self.cfg.config_path.is_some(),
                     "recovered_pending": self.recovered_pending.load(Ordering::Relaxed),
                 });
@@ -1656,6 +2243,8 @@ impl Gateway {
                     "webhooks_rate_limited": self.webhooks_rate_limited.load(Ordering::Relaxed),
                     "webhooks_deduplicated": self.webhooks_deduplicated.load(Ordering::Relaxed),
                     "webhooks_filtered": self.webhooks_filtered.load(Ordering::Relaxed),
+                    "outbound_published": self.outbound_published.load(Ordering::Relaxed),
+                    "endpoints_auto_disabled": self.endpoints_auto_disabled.load(Ordering::Relaxed),
                     "deliveries_success": self.deliveries_success.load(Ordering::Relaxed),
                     "deliveries_failed": self.deliveries_failed.load(Ordering::Relaxed),
                     "deliveries_dlq": self.deliveries_dlq.load(Ordering::Relaxed),
@@ -1678,13 +2267,19 @@ impl Gateway {
                         let cb: CircuitSnapshot = r.breaker.snapshot();
                         json!({
                             "slug": r.policy.slug,
+                            "tenant_id": r.policy.tenant_id,
+                            "direction": r.policy.direction,
                             "provider": r.policy.provider.as_str(),
                             "targets": r.policy.targets,
                             "active": r.policy.active,
+                            "auto_disabled": r.auto_disabled.load(Ordering::Relaxed),
                             "has_secret": r.verifier.has_secret(),
                             "outbound_signed": r.outbound_signer.enabled(),
                             "dedupe_window_sec": r.policy.dedupe_window_sec,
                             "rate_limit_per_sec": r.policy.rate_limit_per_sec,
+                            "delivery_rate_per_sec": r.policy.delivery_rate_per_sec,
+                            "max_in_flight": r.policy.max_in_flight,
+                            "auto_disable_after": r.policy.auto_disable_after,
                             "filter_rules": r.policy.filter_rules,
                             "has_transform": r.policy.transform_rules.as_ref().map(|t| !t.is_empty()).unwrap_or(false),
                             "circuit": cb,
@@ -1853,6 +2448,631 @@ impl Gateway {
             _ => resp.set_static(404, br#"{"error":"not_found"}"#),
         }
     }
+
+    /// Bidirectional Outbound Webhooks-as-a-Service (WaaS) publish API:
+    /// `POST /o/publish` or `POST /api/publish`.
+    /// Persists matched tenant deliveries to WAL before returning `202 Accepted`,
+    /// applies topic/filter matching, edge transforms, Standard Webhooks v1 signing,
+    /// delivery pacing, concurrency caps, Event Sinks, and OTLP tracing.
+    fn handle_outbound_publish(&self, req: &RequestView<'_>, resp: &mut Response) {
+        if !self.cfg.publish_api_key.trim().is_empty() {
+            let supplied = extract_bearer_or_key(req, "X-Hookguard-Key");
+            if !ct_str_eq(&supplied, self.cfg.publish_api_key.trim()) {
+                resp.set_static(401, br#"{"error":"unauthorized_publish_key"}"#);
+                return;
+            }
+        }
+
+        #[derive(Deserialize)]
+        struct PublishReq {
+            #[serde(default)]
+            tenant_id: String,
+            #[serde(default)]
+            slug: String,
+            event_type: String,
+            #[serde(default)]
+            idempotency_key: String,
+            payload: Value,
+        }
+
+        let body: PublishReq = match serde_json::from_slice(req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({"error": format!("invalid publish payload: {e}")});
+                resp.set_dynamic(400, "application/json", serde_json::to_vec(&err).unwrap());
+                return;
+            }
+        };
+
+        let tenant_id = body.tenant_id.trim().to_owned();
+        let slug_filter = body.slug.trim().to_owned();
+        let event_type = body.event_type.trim().to_owned();
+        if tenant_id.is_empty() && slug_filter.is_empty() {
+            resp.set_static(400, br#"{"error":"tenant_id or slug is required"}"#);
+            return;
+        }
+        if event_type.is_empty() {
+            resp.set_static(400, br#"{"error":"event_type is required"}"#);
+            return;
+        }
+
+        let payload_bytes = serde_json::to_vec(&body.payload).unwrap_or_default();
+        let payload_str = String::from_utf8_lossy(&payload_bytes).into_owned();
+        let now_unix = now_unix_secs();
+        let span_start = now_unix_nanos();
+        let trace_ctx = TraceContext::from_traceparent_or_new(req.header_str("traceparent"));
+
+        let routes = self.routes.read().unwrap().clone();
+        let mut matched_slugs: Vec<String> = Vec::new();
+        for (slug, rt) in routes.iter() {
+            if !rt.policy.active || rt.auto_disabled.load(Ordering::Relaxed) {
+                continue;
+            }
+            if !slug_filter.is_empty() && slug != &slug_filter {
+                continue;
+            }
+            if !tenant_id.is_empty() && rt.policy.tenant_id != tenant_id {
+                continue;
+            }
+            if let Some(ref f) = rt.filter {
+                let (ok, _) = f.evaluate(&event_type, &payload_bytes);
+                if !ok {
+                    continue;
+                }
+            }
+            matched_slugs.push(slug.clone());
+        }
+        matched_slugs.sort();
+
+        if matched_slugs.is_empty() {
+            let res = json!({
+                "status": "no_matching_endpoints",
+                "tenant_id": tenant_id,
+                "event_type": event_type,
+                "matched_endpoints": 0,
+                "delivery_ids": []
+            });
+            resp.set_dynamic(202, "application/json", serde_json::to_vec(&res).unwrap());
+            return;
+        }
+
+        let mut events_to_commit: Vec<(CapturedEvent, Option<String>)> =
+            Vec::with_capacity(matched_slugs.len());
+        let mut wal_encoded: Vec<Vec<u8>> = Vec::with_capacity(matched_slugs.len());
+        let mut delivery_ids: Vec<String> = Vec::with_capacity(matched_slugs.len());
+
+        for slug in &matched_slugs {
+            let rt = routes.get(slug).unwrap();
+            let mut dedupe_k = None;
+            if !body.idempotency_key.trim().is_empty() && rt.policy.dedupe_window_sec > 0 {
+                if let Some(existing) = self.dedupe.check(
+                    slug,
+                    body.idempotency_key.trim(),
+                    now_unix - rt.policy.dedupe_window_sec,
+                ) {
+                    self.webhooks_deduplicated.fetch_add(1, Ordering::Relaxed);
+                    delivery_ids.push(existing);
+                    continue;
+                }
+                dedupe_k = Some(body.idempotency_key.trim().to_owned());
+            }
+
+            let ev_id = fast_random_hex(12);
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("Content-Type".into(), vec!["application/json".into()]);
+            hdrs.insert("X-Hookguard-Event-Type".into(), vec![event_type.clone()]);
+            let ev = CapturedEvent {
+                id: ev_id.clone(),
+                method: "POST".into(),
+                path: format!("/o/publish/{slug}"),
+                slug: slug.clone(),
+                tenant_id: rt.policy.tenant_id.clone(),
+                event_type: event_type.clone(),
+                direction: "outbound".into(),
+                traceparent: trace_ctx.to_traceparent(),
+                headers: hdrs,
+                payload: payload_str.clone(),
+                payload_bytes: payload_bytes.len(),
+                verified: true,
+                verify_reason: "outbound_publish".into(),
+                verify_details: "Published via Bidirectional WaaS API".into(),
+                filtered: false,
+                filter_reason: String::new(),
+                delivery_state: "PENDING".into(),
+                received_at: Utc::now().to_rfc3339(),
+                attempts: Vec::new(),
+            };
+            if self.wal.is_some() {
+                if let Ok(enc) = serde_json::to_vec(&ev) {
+                    wal_encoded.push(enc);
+                }
+            }
+            delivery_ids.push(ev_id);
+            events_to_commit.push((ev, dedupe_k));
+        }
+
+        if let Some(ref w) = self.wal {
+            if !wal_encoded.is_empty() {
+                let refs: Vec<&[u8]> = wal_encoded.iter().map(|v| v.as_slice()).collect();
+                if w.append_batch(RecordType::Event, &refs).is_err() {
+                    resp.set_static(503, br#"{"error":"wal_durability_error"}"#);
+                    return;
+                }
+            }
+        }
+
+        for (ev, dk) in events_to_commit {
+            self.outbound_published.fetch_add(1, Ordering::Relaxed);
+            self.finalize_accepted_event(ev, &routes, dk, now_unix);
+        }
+
+        if let Some(ref tr) = self.tracer {
+            tr.record_simple(
+                &trace_ctx,
+                "hookguard.publish",
+                4,
+                span_start,
+                true,
+                "accepted",
+                vec![
+                    ("hookguard.tenant_id".into(), tenant_id.clone()),
+                    ("hookguard.event_type".into(), event_type.clone()),
+                    ("hookguard.matched_endpoints".into(), delivery_ids.len().to_string()),
+                ],
+            );
+        }
+
+        let res = json!({
+            "status": "accepted",
+            "tenant_id": tenant_id,
+            "event_type": event_type,
+            "matched_endpoints": delivery_ids.len(),
+            "delivery_ids": delivery_ids,
+            "traceparent": trace_ctx.to_traceparent(),
+        });
+        resp.set_dynamic(202, "application/json", serde_json::to_vec(&res).unwrap());
+    }
+
+    /// Issues a signed, short-lived, tenant-scoped session token and iframe URL
+    /// for the White-Label Embeddable Customer Portal (`POST /api/portal-sessions`).
+    fn handle_create_portal_session(&self, req: &RequestView<'_>, resp: &mut Response) {
+        if !self.cfg.portal_admin_key.trim().is_empty() {
+            let supplied = extract_bearer_or_key(req, "X-Hookguard-Admin-Key");
+            if !ct_str_eq(&supplied, self.cfg.portal_admin_key.trim()) {
+                resp.set_static(401, br#"{"error":"unauthorized_portal_admin"}"#);
+                return;
+            }
+        }
+
+        #[derive(Deserialize)]
+        struct SessionReq {
+            tenant_id: String,
+            #[serde(default)]
+            brand_name: String,
+            #[serde(default)]
+            accent_color: String,
+            #[serde(default)]
+            ttl_sec: i64,
+            #[serde(default)]
+            read_only: bool,
+        }
+
+        let body: SessionReq = match serde_json::from_slice(req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({"error": format!("invalid portal session request: {e}")});
+                resp.set_dynamic(400, "application/json", serde_json::to_vec(&err).unwrap());
+                return;
+            }
+        };
+        if body.tenant_id.trim().is_empty() {
+            resp.set_static(400, br#"{"error":"tenant_id is required"}"#);
+            return;
+        }
+        let now = now_unix_secs();
+        let ttl = if body.ttl_sec > 0 {
+            body.ttl_sec.clamp(60, 86_400)
+        } else {
+            3600
+        };
+        let claims = PortalClaims {
+            tenant_id: body.tenant_id.trim().to_owned(),
+            iat: now,
+            exp: now + ttl,
+            brand_name: if body.brand_name.trim().is_empty() {
+                "Webhook Portal".to_owned()
+            } else {
+                body.brand_name.trim().to_owned()
+            },
+            accent_color: if body.accent_color.trim().is_empty() {
+                "#a3e635".to_owned()
+            } else {
+                body.accent_color.trim().to_owned()
+            },
+            can_write: !body.read_only,
+        };
+        match self.portal_signer.issue(&claims) {
+            Ok(token) => {
+                let portal_url = format!("http://localhost:{}/portal?token={token}", self.cfg.ui_port);
+                let out = json!({
+                    "token": token,
+                    "tenant_id": claims.tenant_id,
+                    "expires_at": claims.exp,
+                    "portal_url": portal_url,
+                    "iframe_html": format!(r#"<iframe src="{portal_url}" width="100%" height="760" frameborder="0"></iframe>"#),
+                });
+                resp.set_dynamic(201, "application/json", serde_json::to_vec(&out).unwrap());
+            }
+            Err(e) => {
+                let out = json!({"error": e});
+                resp.set_dynamic(400, "application/json", serde_json::to_vec(&out).unwrap());
+            }
+        }
+    }
+
+    /// Strict tenant-isolated self-service API powering the Embeddable Customer Portal.
+    fn handle_portal_api(&self, method: &str, path: &str, req: &RequestView<'_>, resp: &mut Response) {
+        let token = extract_portal_token(req);
+        let claims = match self.portal_signer.verify(&token, now_unix_secs()) {
+            Ok(c) => c,
+            Err(e) => {
+                let out = json!({"error": e});
+                resp.set_dynamic(401, "application/json", serde_json::to_vec(&out).unwrap());
+                return;
+            }
+        };
+
+        match (method, path) {
+            ("GET", "/api/portal/me") => {
+                resp.set_dynamic(200, "application/json", serde_json::to_vec(&claims).unwrap());
+            }
+            ("GET", "/api/portal/endpoints") => {
+                let routes = self.routes.read().unwrap().clone();
+                let mut list: Vec<Value> = routes
+                    .values()
+                    .filter(|r| r.policy.tenant_id == claims.tenant_id)
+                    .map(|r| {
+                        let preview = if r.policy.outbound_secret.len() > 10 {
+                            format!(
+                                "{}••••{}",
+                                &r.policy.outbound_secret[..6],
+                                &r.policy.outbound_secret[r.policy.outbound_secret.len() - 4..]
+                            )
+                        } else if !r.policy.outbound_secret.is_empty() {
+                            "••••••".to_owned()
+                        } else {
+                            String::new()
+                        };
+                        json!({
+                            "slug": r.policy.slug,
+                            "targets": r.policy.targets,
+                            "active": r.policy.active,
+                            "auto_disabled": r.auto_disabled.load(Ordering::Relaxed),
+                            "event_types": r.policy.filter_rules.as_ref().map(|f| f.event_types.clone()).unwrap_or_default(),
+                            "delivery_rate_per_sec": r.policy.delivery_rate_per_sec,
+                            "max_in_flight": r.policy.max_in_flight,
+                            "signing_secret_preview": preview,
+                            "circuit": r.breaker.snapshot(),
+                        })
+                    })
+                    .collect();
+                list.sort_by(|a, b| a["slug"].as_str().cmp(&b["slug"].as_str()));
+                let out = json!({"tenant_id": claims.tenant_id, "endpoints": list});
+                resp.set_dynamic(200, "application/json", serde_json::to_vec(&out).unwrap());
+            }
+            ("POST", "/api/portal/endpoints") => {
+                if !claims.can_write {
+                    resp.set_static(403, br#"{"error":"read_only_portal_session"}"#);
+                    return;
+                }
+                #[derive(Deserialize)]
+                struct CreateEpReq {
+                    target_url: String,
+                    #[serde(default)]
+                    slug: String,
+                    #[serde(default)]
+                    event_types: Vec<String>,
+                    #[serde(default)]
+                    delivery_rate_per_sec: f64,
+                    #[serde(default)]
+                    max_in_flight: usize,
+                }
+                let body: CreateEpReq = match serde_json::from_slice(req.body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let out = json!({"error": format!("invalid endpoint payload: {e}")});
+                        resp.set_dynamic(400, "application/json", serde_json::to_vec(&out).unwrap());
+                        return;
+                    }
+                };
+                if let Err(e) = validate_sink_target(&body.target_url, !self.cfg.strict_ssrf) {
+                    let out = json!({"error": format!("invalid destination target: {e}")});
+                    resp.set_dynamic(400, "application/json", serde_json::to_vec(&out).unwrap());
+                    return;
+                }
+
+                let slug = if body.slug.trim().is_empty() {
+                    format!("{}-{}", sanitize_slug(&claims.tenant_id), fast_random_hex(4))
+                } else {
+                    format!("{}-{}", sanitize_slug(&claims.tenant_id), sanitize_slug(&body.slug))
+                };
+                let raw_secret = fast_random_hex(24);
+                let signing_secret = format!("whsec_{}", STANDARD.encode(raw_secret.as_bytes()));
+                let filter_rules = if body.event_types.is_empty() {
+                    None
+                } else {
+                    Some(FilterRules {
+                        event_types: body.event_types,
+                        ..Default::default()
+                    })
+                };
+                let policy = RoutePolicy {
+                    slug: slug.clone(),
+                    tenant_id: claims.tenant_id.clone(),
+                    direction: "outbound".into(),
+                    targets: vec![body.target_url.trim().to_owned()],
+                    provider: Provider::StandardWebhooks,
+                    secret: String::new(),
+                    outbound_secret: signing_secret.clone(),
+                    dedupe_window_sec: 300,
+                    filter_rules,
+                    transform_rules: None,
+                    custom_headers: BTreeMap::new(),
+                    rate_limit_per_sec: 0.0,
+                    rate_limit_burst: 0,
+                    delivery_rate_per_sec: body.delivery_rate_per_sec.max(0.0),
+                    max_in_flight: body.max_in_flight,
+                    auto_disable_after: 50,
+                    retry_strategy: "exponential".into(),
+                    retry_base_delay_ms: 1000,
+                    cb_threshold: 5,
+                    cb_cooldown_sec: 30,
+                    max_retries: self.cfg.max_retries,
+                    timeout_ms: 5000,
+                    active: true,
+                };
+                let compiled_rt = compile_single_route(policy, self.cfg.tolerance_sec, &self.default_signer);
+                {
+                    let mut guard = self.routes.write().unwrap();
+                    let mut next = (**guard).clone_map_shallow();
+                    next.insert(slug.clone(), compiled_rt);
+                    *guard = Arc::new(next);
+                }
+                let out = json!({
+                    "slug": slug,
+                    "tenant_id": claims.tenant_id,
+                    "target_url": body.target_url.trim(),
+                    "outbound_signing_secret": signing_secret,
+                });
+                resp.set_dynamic(201, "application/json", serde_json::to_vec(&out).unwrap());
+            }
+            ("POST", p) if p.starts_with("/api/portal/endpoints/") && p.ends_with("/toggle") => {
+                if !claims.can_write {
+                    resp.set_static(403, br#"{"error":"read_only_portal_session"}"#);
+                    return;
+                }
+                let slug = &p["/api/portal/endpoints/".len()..p.len() - "/toggle".len()];
+                let mut guard = self.routes.write().unwrap();
+                let mut next = (**guard).clone_map_shallow();
+                let Some(rt) = next.get_mut(slug) else {
+                    resp.set_static(404, br#"{"error":"endpoint_not_found"}"#);
+                    return;
+                };
+                if rt.policy.tenant_id != claims.tenant_id {
+                    resp.set_static(403, br#"{"error":"tenant_scope_denied"}"#);
+                    return;
+                }
+                if rt.auto_disabled.load(Ordering::Relaxed) {
+                    rt.auto_disabled.store(false, Ordering::SeqCst);
+                    rt.consecutive_dlq.store(0, Ordering::Relaxed);
+                    rt.policy.active = true;
+                } else {
+                    rt.policy.active = !rt.policy.active;
+                }
+                let active = rt.policy.active;
+                *guard = Arc::new(next);
+                let out = json!({"slug": slug, "active": active, "auto_disabled": false});
+                resp.set_dynamic(200, "application/json", serde_json::to_vec(&out).unwrap());
+            }
+            ("POST", p) if p.starts_with("/api/portal/endpoints/") && p.ends_with("/rotate-secret") => {
+                if !claims.can_write {
+                    resp.set_static(403, br#"{"error":"read_only_portal_session"}"#);
+                    return;
+                }
+                let slug = &p["/api/portal/endpoints/".len()..p.len() - "/rotate-secret".len()];
+                let mut guard = self.routes.write().unwrap();
+                let mut next = (**guard).clone_map_shallow();
+                let Some(rt) = next.get_mut(slug) else {
+                    resp.set_static(404, br#"{"error":"endpoint_not_found"}"#);
+                    return;
+                };
+                if rt.policy.tenant_id != claims.tenant_id {
+                    resp.set_static(403, br#"{"error":"tenant_scope_denied"}"#);
+                    return;
+                }
+                let new_secret = format!("whsec_{}", STANDARD.encode(fast_random_hex(24).as_bytes()));
+                rt.policy.outbound_secret = new_secret.clone();
+                rt.outbound_signer = OutboundSigner::new(&new_secret);
+                *guard = Arc::new(next);
+                let out = json!({"slug": slug, "outbound_signing_secret": new_secret});
+                resp.set_dynamic(200, "application/json", serde_json::to_vec(&out).unwrap());
+            }
+            ("POST", p) if p.starts_with("/api/portal/endpoints/") && p.ends_with("/test") => {
+                if !claims.can_write {
+                    resp.set_static(403, br#"{"error":"read_only_portal_session"}"#);
+                    return;
+                }
+                let slug = &p["/api/portal/endpoints/".len()..p.len() - "/test".len()];
+                let routes = self.routes.read().unwrap().clone();
+                let Some(rt) = routes.get(slug) else {
+                    resp.set_static(404, br#"{"error":"endpoint_not_found"}"#);
+                    return;
+                };
+                if rt.policy.tenant_id != claims.tenant_id {
+                    resp.set_static(403, br#"{"error":"tenant_scope_denied"}"#);
+                    return;
+                }
+                let ev_id = fast_random_hex(12);
+                let payload = json!({
+                    "id": format!("evt_test_{ev_id}"),
+                    "type": "hookguard.portal.test",
+                    "tenant_id": claims.tenant_id,
+                    "created_at": Utc::now().to_rfc3339(),
+                    "data": {"message": "Synthetic test delivery from HookGuard Customer Portal"}
+                })
+                .to_string();
+                let mut hdrs = BTreeMap::new();
+                hdrs.insert("Content-Type".into(), vec!["application/json".into()]);
+                let ev = CapturedEvent {
+                    id: ev_id.clone(),
+                    method: "POST".into(),
+                    path: format!("/o/portal-test/{slug}"),
+                    slug: slug.to_owned(),
+                    tenant_id: claims.tenant_id.clone(),
+                    event_type: "hookguard.portal.test".into(),
+                    direction: "outbound".into(),
+                    traceparent: TraceContext::from_traceparent_or_new("").to_traceparent(),
+                    headers: hdrs,
+                    payload_bytes: payload.len(),
+                    payload,
+                    verified: true,
+                    verify_reason: "portal_test".into(),
+                    verify_details: "Synthetic test triggered via Customer Portal".into(),
+                    filtered: false,
+                    filter_reason: String::new(),
+                    delivery_state: "PENDING".into(),
+                    received_at: Utc::now().to_rfc3339(),
+                    attempts: Vec::new(),
+                };
+                self.finalize_accepted_event(ev, &routes, None, now_unix_secs());
+                let out = json!({"status": "queued", "delivery_id": ev_id, "slug": slug});
+                resp.set_dynamic(202, "application/json", serde_json::to_vec(&out).unwrap());
+            }
+            ("DELETE", p) if p.starts_with("/api/portal/endpoints/") => {
+                if !claims.can_write {
+                    resp.set_static(403, br#"{"error":"read_only_portal_session"}"#);
+                    return;
+                }
+                let slug = &p["/api/portal/endpoints/".len()..];
+                let mut guard = self.routes.write().unwrap();
+                let mut next = (**guard).clone_map_shallow();
+                match next.get(slug) {
+                    Some(rt) if rt.policy.tenant_id == claims.tenant_id => {
+                        next.remove(slug);
+                        *guard = Arc::new(next);
+                        let out = json!({"deleted": slug});
+                        resp.set_dynamic(200, "application/json", serde_json::to_vec(&out).unwrap());
+                    }
+                    Some(_) => resp.set_static(403, br#"{"error":"tenant_scope_denied"}"#),
+                    None => resp.set_static(404, br#"{"error":"endpoint_not_found"}"#),
+                }
+            }
+            ("GET", "/api/portal/events") => {
+                let events: Vec<CapturedEvent> = self
+                    .history
+                    .read()
+                    .unwrap()
+                    .snapshot()
+                    .into_iter()
+                    .filter(|e| e.tenant_id == claims.tenant_id)
+                    .collect();
+                let out = json!({"tenant_id": claims.tenant_id, "events": events});
+                resp.set_dynamic(200, "application/json", serde_json::to_vec(&out).unwrap());
+            }
+            ("POST", p) if p.starts_with("/api/portal/events/") && p.ends_with("/replay") => {
+                if !claims.can_write {
+                    resp.set_static(403, br#"{"error":"read_only_portal_session"}"#);
+                    return;
+                }
+                let id = &p["/api/portal/events/".len()..p.len() - "/replay".len()];
+                let belongs = {
+                    let h = self.history.read().unwrap();
+                    h.events
+                        .get(id)
+                        .or_else(|| h.dlq.get(id).map(|d| &d.event))
+                        .map(|e| e.tenant_id == claims.tenant_id)
+                        .unwrap_or(false)
+                };
+                if !belongs {
+                    resp.set_static(404, br#"{"error":"event_not_found"}"#);
+                    return;
+                }
+                match self.replay_event(id, None, None) {
+                    Some(attempts) => {
+                        let out = json!({"event_id": id, "attempts": attempts});
+                        resp.set_dynamic(200, "application/json", serde_json::to_vec(&out).unwrap());
+                    }
+                    None => resp.set_static(404, br#"{"error":"event_not_found"}"#),
+                }
+            }
+            _ => resp.set_static(404, br#"{"error":"portal_route_not_found"}"#),
+        }
+    }
+}
+
+trait CloneRouteMap {
+    fn clone_map_shallow(&self) -> HashMap<String, CompiledRoute>;
+}
+
+impl CloneRouteMap for HashMap<String, CompiledRoute> {
+    fn clone_map_shallow(&self) -> HashMap<String, CompiledRoute> {
+        let mut out = HashMap::with_capacity(self.len() + 1);
+        for (k, v) in self {
+            out.insert(
+                k.clone(),
+                CompiledRoute {
+                    policy: v.policy.clone(),
+                    verifier: v.verifier.clone(),
+                    outbound_signer: v.outbound_signer.clone(),
+                    filter: v.filter.clone(),
+                    limiter: TokenBucket::new(v.policy.rate_limit_per_sec, v.policy.rate_limit_burst),
+                    pacer: v.pacer.clone(),
+                    concurrency: v.concurrency.clone(),
+                    breaker: Arc::clone(&v.breaker),
+                    auto_disabled: Arc::clone(&v.auto_disabled),
+                    consecutive_dlq: Arc::clone(&v.consecutive_dlq),
+                },
+            );
+        }
+        out
+    }
+}
+
+fn compile_single_route(
+    pol: RoutePolicy,
+    tolerance_sec: i64,
+    default_signer: &OutboundSigner,
+) -> CompiledRoute {
+    let verifier = Verifier::new(pol.provider, &pol.secret, tolerance_sec);
+    let signer = if !pol.outbound_secret.trim().is_empty() {
+        OutboundSigner::new(&pol.outbound_secret)
+    } else {
+        default_signer.clone()
+    };
+    let filter = pol
+        .filter_rules
+        .as_ref()
+        .filter(|f| !f.is_empty())
+        .map(|f| f.compile());
+    let limiter = TokenBucket::new(pol.rate_limit_per_sec, pol.rate_limit_burst);
+    let pacer = TokenBucket::new(pol.delivery_rate_per_sec, 0).map(Arc::new);
+    let concurrency = ConcurrencyCap::new(pol.max_in_flight).map(Arc::new);
+    let breaker = Arc::new(CircuitBreaker::new(
+        pol.cb_threshold,
+        Duration::from_secs(pol.cb_cooldown_sec),
+    ));
+    CompiledRoute {
+        policy: pol,
+        verifier,
+        outbound_signer: signer,
+        filter,
+        limiter,
+        pacer,
+        concurrency,
+        breaker,
+        auto_disabled: Arc::new(AtomicBool::new(false)),
+        consecutive_dlq: Arc::new(AtomicI64::new(0)),
+    }
 }
 
 fn compile_routes(
@@ -1868,6 +3088,8 @@ fn compile_routes(
             CompiledRoute {
                 policy: RoutePolicy {
                     slug: slug.clone(),
+                    tenant_id: String::new(),
+                    direction: "inbound".into(),
                     targets: targets.clone(),
                     provider: cfg.provider,
                     secret: cfg.ingress_secret.clone(),
@@ -1878,6 +3100,11 @@ fn compile_routes(
                     custom_headers: BTreeMap::new(),
                     rate_limit_per_sec: 0.0,
                     rate_limit_burst: 0,
+                    delivery_rate_per_sec: 0.0,
+                    max_in_flight: 0,
+                    auto_disable_after: 0,
+                    retry_strategy: "exponential".into(),
+                    retry_base_delay_ms: 1000,
                     cb_threshold: 5,
                     cb_cooldown_sec: 30,
                     max_retries: cfg.max_retries,
@@ -1888,37 +3115,18 @@ fn compile_routes(
                 outbound_signer: default_signer.clone(),
                 filter: default_filter.clone(),
                 limiter: None,
+                pacer: None,
+                concurrency: None,
                 breaker: Arc::new(CircuitBreaker::new(5, Duration::from_secs(30))),
+                auto_disabled: Arc::new(AtomicBool::new(false)),
+                consecutive_dlq: Arc::new(AtomicI64::new(0)),
             },
         );
     }
     for (slug, pol) in &cfg.route_policies {
-        let verifier = Verifier::new(pol.provider, &pol.secret, cfg.tolerance_sec);
-        let signer = if !pol.outbound_secret.trim().is_empty() {
-            OutboundSigner::new(&pol.outbound_secret)
-        } else {
-            default_signer.clone()
-        };
-        let filter = pol
-            .filter_rules
-            .as_ref()
-            .filter(|f| !f.is_empty())
-            .map(|f| f.compile());
-        let limiter = TokenBucket::new(pol.rate_limit_per_sec, pol.rate_limit_burst);
-        let breaker = Arc::new(CircuitBreaker::new(
-            pol.cb_threshold,
-            Duration::from_secs(pol.cb_cooldown_sec),
-        ));
         map.insert(
             slug.clone(),
-            CompiledRoute {
-                policy: pol.clone(),
-                verifier,
-                outbound_signer: signer,
-                filter,
-                limiter,
-                breaker,
-            },
+            compile_single_route(pol.clone(), cfg.tolerance_sec, default_signer),
         );
     }
     map
@@ -1967,11 +3175,17 @@ fn make_captured_event(
         full_path.push('?');
         full_path.push_str(&String::from_utf8_lossy(req.query));
     }
+    let traceparent = TraceContext::from_traceparent_or_new(req.header_str("traceparent")).to_traceparent();
+    let event_type = extract_event_type_hdr_fast(req).to_owned();
     CapturedEvent {
         id,
         method: String::from_utf8_lossy(req.method).into_owned(),
         path: full_path,
         slug: slug.to_owned(),
+        tenant_id: String::new(),
+        event_type,
+        direction: "inbound".into(),
+        traceparent,
         headers: req.clone_headers_map(),
         payload: String::from_utf8_lossy(req.body).into_owned(),
         payload_bytes: req.body.len(),
@@ -1984,6 +3198,48 @@ fn make_captured_event(
         received_at: Utc::now().to_rfc3339(),
         attempts: Vec::new(),
     }
+}
+
+fn parse_retry_after_secs(hdr: Option<&str>) -> Option<u64> {
+    hdr?.trim().parse::<u64>().ok()
+}
+
+fn extract_bearer_or_key(req: &RequestView<'_>, alt_hdr: &str) -> String {
+    let auth = req.header_str("Authorization").trim();
+    if let Some(rest) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+        return rest.trim().to_owned();
+    }
+    req.header_str(alt_hdr).trim().to_owned()
+}
+
+fn extract_portal_token(req: &RequestView<'_>) -> String {
+    let from_hdr = extract_bearer_or_key(req, "X-Hookguard-Portal-Token");
+    if !from_hdr.is_empty() {
+        return from_hdr;
+    }
+    let query = std::str::from_utf8(req.query).unwrap_or("");
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" {
+                return v.trim().to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn ct_str_eq(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' })
+        .take(24)
+        .collect();
+    if s.is_empty() { "tenant".into() } else { s }
 }
 
 fn extract_host_port(raw_url: &str) -> Option<(String, u16)> {
@@ -2044,4 +3300,234 @@ pub fn decode_wal_key(raw: &str) -> Result<Option<[u8; 32]>, String> {
         return Ok(Some(arr));
     }
     Err("encryption key must be 32 raw bytes, 64 hex chars, or 44-char base64".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v070_bidirectional_portal_sinks_otlp_and_auto_disable() {
+        // 1. Spawn a local HTTP receiver capturing Standard Webhooks + W3C traceparent.
+        let received: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&received);
+        let receiver = Server::new(
+            ServerConfig::default(),
+            Arc::new(move |reqs, resps| {
+                for (req, resp) in reqs.iter().zip(resps.iter_mut()) {
+                    let tp = req.header_str("traceparent").to_owned();
+                    let sig = req.header_str("webhook-signature").to_owned();
+                    let body = String::from_utf8_lossy(req.body).into_owned();
+                    rec_clone.lock().unwrap().push((tp, sig, body));
+                    resp.set_static(200, br#"{"ok":true}"#);
+                }
+            }),
+        )
+        .spawn("127.0.0.1:0")
+        .unwrap();
+        let receiver_url = format!("http://{}/customer-hook", receiver.addr());
+
+        // 2. Spawn a dead receiver (always 500) to verify auto-disable after 1 DLQ.
+        let bad_receiver = Server::new(
+            ServerConfig::default(),
+            Arc::new(|reqs, resps| {
+                for (_, resp) in reqs.iter().zip(resps.iter_mut()) {
+                    resp.set_static(500, br#"{"error":"boom"}"#);
+                }
+            }),
+        )
+        .spawn("127.0.0.1:0")
+        .unwrap();
+        let bad_url = format!("http://{}/dead", bad_receiver.addr());
+
+        // 3. Configure Gateway with Portal, Publish Key, and an NDJSON File Sink + Poison Endpoint.
+        let tmp_sink = std::env::temp_dir().join(format!("hg-v070-sink-{}.ndjson", fast_random_hex(4)));
+        let sink_uri = format!("file://{}", tmp_sink.display());
+        let mut policies = BTreeMap::new();
+        policies.insert(
+            "acme-file-sink".into(),
+            RoutePolicy {
+                slug: "acme-file-sink".into(),
+                tenant_id: "org_acme".into(),
+                direction: "outbound".into(),
+                targets: vec![sink_uri],
+                provider: Provider::StandardWebhooks,
+                secret: String::new(),
+                outbound_secret: String::new(),
+                dedupe_window_sec: 0,
+                filter_rules: Some(FilterRules {
+                    event_types: vec!["invoice.*".into()],
+                    ..Default::default()
+                }),
+                transform_rules: None,
+                custom_headers: BTreeMap::new(),
+                rate_limit_per_sec: 0.0,
+                rate_limit_burst: 0,
+                delivery_rate_per_sec: 0.0,
+                max_in_flight: 4,
+                auto_disable_after: 0,
+                retry_strategy: "linear".into(),
+                retry_base_delay_ms: 50,
+                cb_threshold: 5,
+                cb_cooldown_sec: 30,
+                max_retries: 0,
+                timeout_ms: 2000,
+                active: true,
+            },
+        );
+        policies.insert(
+            "poison-ep".into(),
+            RoutePolicy {
+                slug: "poison-ep".into(),
+                tenant_id: "org_poison".into(),
+                direction: "outbound".into(),
+                targets: vec![bad_url],
+                provider: Provider::StandardWebhooks,
+                secret: String::new(),
+                outbound_secret: String::new(),
+                dedupe_window_sec: 0,
+                filter_rules: None,
+                transform_rules: None,
+                custom_headers: BTreeMap::new(),
+                rate_limit_per_sec: 0.0,
+                rate_limit_burst: 0,
+                delivery_rate_per_sec: 0.0,
+                max_in_flight: 1,
+                auto_disable_after: 1,
+                retry_strategy: "linear".into(),
+                retry_base_delay_ms: 50,
+                cb_threshold: 5,
+                cb_cooldown_sec: 30,
+                max_retries: 0,
+                timeout_ms: 2000,
+                active: true,
+            },
+        );
+
+        let test_pub_key = fast_random_hex(12);
+        let test_portal_sec = fast_random_hex(16);
+        let test_admin_key = fast_random_hex(12);
+        let gw = Gateway::new(GatewayConfig {
+            route_policies: policies,
+            strict_ssrf: false,
+            publish_api_key: test_pub_key.clone(),
+            portal_secret: test_portal_sec,
+            portal_admin_key: test_admin_key.clone(),
+            worker_count: 4,
+            quiet: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let ingress = Server::new_async(ServerConfig::default(), gw.ingress_async_handler())
+            .spawn("127.0.0.1:0")
+            .unwrap();
+        let ui = gw.spawn_ui("127.0.0.1:0").unwrap();
+        let ui_base = format!("http://{}", ui.addr());
+        let ing_base = format!("http://{}", ingress.addr());
+        let client = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build();
+
+        // 4. Issue signed Portal Session for tenant `org_acme` and another for `org_other`.
+        let sess_acme: Value = client
+            .post(&format!("{ui_base}/api/portal-sessions"))
+            .set("Authorization", &format!("Bearer {test_admin_key}"))
+            .send_json(json!({"tenant_id": "org_acme", "brand_name": "Acme Cloud"}))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let tok_acme = sess_acme["token"].as_str().unwrap().to_owned();
+
+        let sess_other: Value = client
+            .post(&format!("{ui_base}/api/portal-sessions"))
+            .set("Authorization", &format!("Bearer {test_admin_key}"))
+            .send_json(json!({"tenant_id": "org_other"}))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let tok_other = sess_other["token"].as_str().unwrap().to_owned();
+
+        // 5. Tenant `org_acme` creates a self-service HTTP webhook endpoint via Portal API.
+        let created: Value = client
+            .post(&format!("{ui_base}/api/portal/endpoints"))
+            .set("Authorization", &format!("Bearer {tok_acme}"))
+            .send_json(json!({
+                "target_url": receiver_url,
+                "event_types": ["invoice.*"],
+                "delivery_rate_per_sec": 100
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert!(created["outbound_signing_secret"].as_str().unwrap().starts_with("whsec_"));
+
+        // Verify strict tenant isolation: `org_other` sees 0 endpoints!
+        let other_eps: Value = client
+            .get(&format!("{ui_base}/api/portal/endpoints"))
+            .set("Authorization", &format!("Bearer {tok_other}"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(other_eps["endpoints"].as_array().unwrap().len(), 0);
+
+        // 6. Publish a Bidirectional WaaS event to `org_acme` (`invoice.paid`) with W3C traceparent!
+        let pub_res: Value = client
+            .post(&format!("{ing_base}/o/publish"))
+            .set("Authorization", &format!("Bearer {test_pub_key}"))
+            .set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .send_json(json!({
+                "tenant_id": "org_acme",
+                "event_type": "invoice.paid",
+                "payload": {"invoice_id": "inv_999", "amount": 49900}
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(pub_res["matched_endpoints"].as_u64(), Some(2));
+
+        // 7. Publish to `org_poison` and confirm automatic endpoint disable after 1 DLQ.
+        let _ = client
+            .post(&format!("{ing_base}/o/publish"))
+            .set("Authorization", &format!("Bearer {test_pub_key}"))
+            .send_json(json!({
+                "tenant_id": "org_poison",
+                "event_type": "test.fail",
+                "payload": {"fail": true}
+            }))
+            .unwrap();
+
+        // Wait up to 2s for async worker deliveries.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !received.lock().unwrap().is_empty()
+                && tmp_sink.exists()
+                && gw.endpoints_auto_disabled.load(Ordering::Relaxed) >= 1
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        // Assert HTTP delivery got Standard Webhooks v1 signature AND propagated traceparent!
+        let got = received.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].0.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+        assert!(got[0].1.starts_with("v1,"));
+        assert!(got[0].2.contains("inv_999"));
+
+        // Assert NDJSON File Sink received the event!
+        let ndjson = fs::read_to_string(&tmp_sink).unwrap();
+        assert!(ndjson.contains("inv_999"));
+
+        // Assert Poison Endpoint auto-disabled!
+        assert_eq!(gw.endpoints_auto_disabled.load(Ordering::Relaxed), 1);
+
+        // Clean up
+        ingress.close();
+        ui.close();
+        receiver.close();
+        bad_receiver.close();
+        gw.close();
+        let _ = fs::remove_file(&tmp_sink);
+    }
 }

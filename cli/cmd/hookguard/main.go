@@ -27,7 +27,7 @@ import (
 	"github.com/dimbulg/HookGuard/cli/internal/wal"
 )
 
-var version = "0.6.0"
+var version = "0.7.0"
 
 type stringSliceFlag []string
 

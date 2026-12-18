@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -28,6 +29,10 @@ const (
 	providerTwitch           = "twitch"
 	providerGitLab           = "gitlab"
 	providerSentry           = "sentry"
+	providerVercel           = "vercel"
+	providerTwilio           = "twilio"
+	providerTelegram         = "telegram"
+	providerBitbucket        = "bitbucket"
 
 	defaultTimestampToleranceSec = 300
 	maxTimestampToleranceSec     = 86400
@@ -72,6 +77,14 @@ func normalizeIngressProvider(raw string) string {
 		return providerGitLab
 	case providerSentry:
 		return providerSentry
+	case providerVercel:
+		return providerVercel
+	case providerTwilio:
+		return providerTwilio
+	case providerTelegram:
+		return providerTelegram
+	case providerBitbucket:
+		return providerBitbucket
 	}
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", providerGeneric:
@@ -84,7 +97,7 @@ func normalizeIngressProvider(raw string) string {
 		return providerShopify
 	case providerSlack:
 		return providerSlack
-	case providerStandardWebhooks, "svix", "standard-webhooks":
+	case providerStandardWebhooks, "svix", "standard-webhooks", "resend", "clerk", "openai", "supabase":
 		return providerStandardWebhooks
 	case providerLinear:
 		return providerLinear
@@ -98,6 +111,14 @@ func normalizeIngressProvider(raw string) string {
 		return providerGitLab
 	case providerSentry:
 		return providerSentry
+	case providerVercel:
+		return providerVercel
+	case providerTwilio:
+		return providerTwilio
+	case providerTelegram:
+		return providerTelegram
+	case providerBitbucket:
+		return providerBitbucket
 	default:
 		return providerGeneric
 	}
@@ -127,6 +148,14 @@ func defaultSignatureHeaderForProvider(provider string) string {
 		return "X-Gitlab-Token"
 	case providerSentry:
 		return "Sentry-Hook-Signature"
+	case providerVercel:
+		return "X-Vercel-Signature"
+	case providerTwilio:
+		return "X-Twilio-Signature"
+	case providerTelegram:
+		return "X-Telegram-Bot-Api-Secret-Token"
+	case providerBitbucket:
+		return "X-Hub-Signature"
 	default:
 		return defaultIngressSignatureHeader
 	}
@@ -438,7 +467,7 @@ func prepareIngressPolicy(policy *ingressEndpointPolicy) {
 				policy.preparedEd25519 = append(policy.preparedEd25519, pub)
 			}
 		}
-	case providerGitLab:
+	case providerGitLab, providerTelegram:
 		policy.preparedGitLabDigests = make([][32]byte, 0, len(secrets))
 		for _, s := range secrets {
 			policy.preparedGitLabDigests = append(policy.preparedGitLabDigests, sha256.Sum256([]byte(s)))
@@ -495,6 +524,14 @@ func verifyProviderRequestSignature(
 				rawSig = getHeaderCanonical(headers, "X-Gitlab-Token")
 			case providerSentry:
 				rawSig = getHeaderCanonical(headers, "Sentry-Hook-Signature")
+			case providerVercel:
+				rawSig = getHeaderCanonical(headers, "X-Vercel-Signature")
+			case providerTwilio:
+				rawSig = getHeaderCanonical(headers, "X-Twilio-Signature")
+			case providerTelegram:
+				rawSig = getHeaderCanonical(headers, "X-Telegram-Bot-Api-Secret-Token")
+			case providerBitbucket:
+				rawSig = getHeaderCanonical(headers, "X-Hub-Signature")
 			default:
 				rawSig = getHeaderCanonical(headers, "X-Hookguard-Signature-256")
 			}
@@ -560,9 +597,13 @@ func verifyProviderRequestSignature(
 			now,
 			tolerance,
 		)
-	case providerGitLab:
+	case providerGitLab, providerTelegram:
 		return verifyGitLabTokenFast(secrets, policy.preparedGitLabDigests, rawSig)
-	case providerGitHub, providerLinear, providerSentry, providerGeneric:
+	case providerVercel:
+		return verifyHMACSHA1HexFast(secrets, policy.preparedSecrets, payload, rawSig)
+	case providerTwilio:
+		return verifyHMACSHA1Base64Fast(secrets, policy.preparedSecrets, payload, rawSig)
+	case providerGitHub, providerLinear, providerSentry, providerBitbucket, providerGeneric:
 		if trimASCIISpace(rawSig) == "" {
 			return signatureCheckResult{
 				Valid:   false,
@@ -1451,4 +1492,70 @@ func verifyHMACSignaturesFast(secrets []string, prepared [][]byte, payload []byt
 		}
 	}
 	return !anyValidSecret
+}
+
+func verifyHMACSHA1HexFast(secrets []string, prepared [][]byte, payload []byte, rawSig string) signatureCheckResult {
+	s := trimASCIISpace(rawSig)
+	if s == "" {
+		return signatureCheckResult{Valid: false, Reason: "signature_missing", Message: "Unauthorized: missing X-Vercel-Signature header"}
+	}
+	if eq := strings.IndexByte(s, '='); eq >= 0 {
+		s = trimASCIISpace(s[eq+1:])
+	}
+	cand, err := hex.DecodeString(s)
+	if err != nil || len(cand) != sha1.Size {
+		return signatureCheckResult{Valid: false, Reason: "signature_invalid", Message: "Unauthorized: malformed HMAC-SHA1 hex signature"}
+	}
+	check := func(k []byte) bool {
+		mac := hmac.New(sha1.New, k)
+		mac.Write(payload)
+		return hmac.Equal(cand, mac.Sum(nil))
+	}
+	if len(prepared) > 0 {
+		for _, k := range prepared {
+			if check(k) {
+				return signatureCheckResult{Valid: true}
+			}
+		}
+		return signatureCheckResult{Valid: false, Reason: "signature_invalid", Message: "Unauthorized: invalid Vercel signature"}
+	}
+	for _, raw := range secrets {
+		if t := trimASCIISpace(raw); t != "" && check([]byte(t)) {
+			return signatureCheckResult{Valid: true}
+		}
+	}
+	return signatureCheckResult{Valid: false, Reason: "signature_invalid", Message: "Unauthorized: invalid Vercel signature"}
+}
+
+func verifyHMACSHA1Base64Fast(secrets []string, prepared [][]byte, payload []byte, rawSig string) signatureCheckResult {
+	s := trimASCIISpace(rawSig)
+	if s == "" {
+		return signatureCheckResult{Valid: false, Reason: "signature_missing", Message: "Unauthorized: missing X-Twilio-Signature header"}
+	}
+	cand, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		cand, err = base64.RawStdEncoding.DecodeString(s)
+	}
+	if err != nil || len(cand) != sha1.Size {
+		return signatureCheckResult{Valid: false, Reason: "signature_invalid", Message: "Unauthorized: malformed Twilio Base64 SHA-1 signature"}
+	}
+	check := func(k []byte) bool {
+		mac := hmac.New(sha1.New, k)
+		mac.Write(payload)
+		return hmac.Equal(cand, mac.Sum(nil))
+	}
+	if len(prepared) > 0 {
+		for _, k := range prepared {
+			if check(k) {
+				return signatureCheckResult{Valid: true}
+			}
+		}
+		return signatureCheckResult{Valid: false, Reason: "signature_invalid", Message: "Unauthorized: invalid Twilio signature"}
+	}
+	for _, raw := range secrets {
+		if t := trimASCIISpace(raw); t != "" && check([]byte(t)) {
+			return signatureCheckResult{Valid: true}
+		}
+	}
+	return signatureCheckResult{Valid: false, Reason: "signature_invalid", Message: "Unauthorized: invalid Twilio signature"}
 }

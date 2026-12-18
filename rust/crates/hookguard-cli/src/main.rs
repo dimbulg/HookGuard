@@ -141,6 +141,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut no_ui = false;
     let mut allow_localhost = false;
     let mut alert_webhook = env::var("HOOKGUARD_ALERT_WEBHOOK").unwrap_or_default();
+    let mut otlp_endpoint = env::var("OTEL_EXPORTER_OTLP_ENDPOINT").unwrap_or_default();
+    let mut publish_api_key = env::var("HOOKGUARD_PUBLISH_KEY").unwrap_or_default();
+    let mut portal_secret = env::var("HOOKGUARD_PORTAL_SECRET").unwrap_or_default();
+    let mut portal_admin_key = env::var("HOOKGUARD_PORTAL_ADMIN_KEY").unwrap_or_default();
     let mut quiet = false;
     let mut workers = 64usize;
     let mut forward_urls: Vec<String> = Vec::new();
@@ -173,6 +177,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--no-ui" => no_ui = true,
             "--allow-localhost" => allow_localhost = true,
             "--alert-webhook" => alert_webhook = next(&mut i, "--alert-webhook")?,
+            "--otlp-endpoint" => otlp_endpoint = next(&mut i, "--otlp-endpoint")?,
+            "--publish-key" => publish_api_key = next(&mut i, "--publish-key")?,
+            "--portal-secret" => portal_secret = next(&mut i, "--portal-secret")?,
+            "--portal-admin-key" => portal_admin_key = next(&mut i, "--portal-admin-key")?,
             "--quiet" => quiet = true,
             "--workers" => workers = next(&mut i, "--workers")?.parse().map_err(|_| "invalid --workers")?,
             "--forward" => {
@@ -246,6 +254,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         dedupe_window_sec: dedupe_window,
         filter_event_types: filter_events,
         alert_webhook_url: alert_webhook,
+        otlp_endpoint: otlp_endpoint.clone(),
+        publish_api_key,
+        portal_secret,
+        portal_admin_key,
         wal_dir: Some(data_dir.clone()),
         wal_sync_mode: sync_mode,
         wal_shards: shards,
@@ -286,11 +298,16 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "\n  \x1b[32;1mHookGuard Standalone Gateway\x1b[0m (v{VERSION} · Zero-GC Rust · zero Postgres/Redis)\n"
         );
         println!("  Ingress URL   : http://localhost:{port}/i/<slug>  [Zero-GC HTTP/1.1 SO_REUSEPORT]");
+        println!("  Outbound WaaS : http://localhost:{port}/o/publish  [Bidirectional Topic Fanout + Sinks]");
         if ui_handle.is_some() {
             println!("  Control Plane : http://localhost:{ui_port}");
+            println!("  Embed Portal  : http://localhost:{ui_port}/portal?token=<signed>  (POST /api/portal-sessions)");
             println!("  Metrics       : http://localhost:{ui_port}/metrics");
         } else {
             println!("  Metrics       : http://localhost:{port}/metrics");
+        }
+        if !otlp_endpoint.trim().is_empty() {
+            println!("  OpenTelemetry : OTLP/HTTP -> {}", otlp_endpoint.trim());
         }
         if let Some(st) = gw.wal_stats() {
             println!(

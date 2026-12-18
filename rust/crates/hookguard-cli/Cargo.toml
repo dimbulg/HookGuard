@@ -20,6 +20,7 @@ hookguard-core = { path = "../hookguard-core" }
 hookguard-edge = { path = "../hookguard-edge" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+subtle = "2.6"
 ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
 
 [target.'cfg(unix)'.dependencies]

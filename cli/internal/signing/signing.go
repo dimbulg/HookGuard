@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -28,6 +29,10 @@ const (
 	ProviderTwitch           = "twitch"
 	ProviderGitLab           = "gitlab"
 	ProviderSentry           = "sentry"
+	ProviderVercel           = "vercel"
+	ProviderTwilio           = "twilio"
+	ProviderTelegram         = "telegram"
+	ProviderBitbucket        = "bitbucket"
 	ProviderAgent            = "agent"
 )
 
@@ -56,7 +61,7 @@ func NormalizeProvider(raw string) string {
 		return ProviderShopify
 	case ProviderSlack:
 		return ProviderSlack
-	case ProviderStandardWebhooks, "standard-webhooks", "svix":
+	case ProviderStandardWebhooks, "standard-webhooks", "svix", "resend", "clerk", "openai", "supabase":
 		return ProviderStandardWebhooks
 	case ProviderLinear:
 		return ProviderLinear
@@ -70,6 +75,14 @@ func NormalizeProvider(raw string) string {
 		return ProviderGitLab
 	case ProviderSentry:
 		return ProviderSentry
+	case ProviderVercel:
+		return ProviderVercel
+	case ProviderTwilio:
+		return ProviderTwilio
+	case ProviderTelegram:
+		return ProviderTelegram
+	case ProviderBitbucket:
+		return ProviderBitbucket
 	case ProviderAgent:
 		return ProviderAgent
 	default:
@@ -101,6 +114,14 @@ func DefaultHeader(provider string) string {
 		return "X-Gitlab-Token"
 	case ProviderSentry:
 		return "Sentry-Hook-Signature"
+	case ProviderVercel:
+		return "X-Vercel-Signature"
+	case ProviderTwilio:
+		return "X-Twilio-Signature"
+	case ProviderTelegram:
+		return "X-Telegram-Bot-Api-Secret-Token"
+	case ProviderBitbucket:
+		return "X-Hub-Signature"
 	default:
 		return "X-HookGuard-Signature-256"
 	}
@@ -199,7 +220,7 @@ func SignRequest(provider string, secret string, payload []byte, now time.Time) 
 	}
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
-	headers.Set("User-Agent", "HookGuard-CLI/0.6.0")
+	headers.Set("User-Agent", "HookGuard-CLI/0.7.0")
 
 	sigHeader := DefaultHeader(norm)
 	ts := strconv.FormatInt(now.UTC().Unix(), 10)
@@ -287,6 +308,31 @@ func SignRequest(provider string, secret string, payload []byte, now time.Time) 
 		if secret != "" {
 			sig := hex.EncodeToString(computeHMAC([]byte(secret), payload))
 			headers.Set(sigHeader, sig)
+		}
+	case ProviderVercel:
+		headers.Set("X-Vercel-Event", "deployment.succeeded")
+		if secret != "" {
+			mac := hmac.New(sha1.New, []byte(secret))
+			mac.Write(payload)
+			headers.Set(sigHeader, hex.EncodeToString(mac.Sum(nil)))
+		}
+	case ProviderTwilio:
+		headers.Set("X-Twilio-Event", "message.delivered")
+		if secret != "" {
+			mac := hmac.New(sha1.New, []byte(secret))
+			mac.Write(payload)
+			headers.Set(sigHeader, base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+		}
+	case ProviderTelegram:
+		if secret != "" {
+			headers.Set(sigHeader, secret)
+		}
+	case ProviderBitbucket:
+		headers.Set("X-Event-Key", "repo:push")
+		headers.Set("X-Request-UUID", id)
+		if secret != "" {
+			sig := hex.EncodeToString(computeHMAC([]byte(secret), payload))
+			headers.Set(sigHeader, "sha256="+sig)
 		}
 	case ProviderAgent:
 		headers.Set("X-Agent-Event", "agent.workflow.completed")
@@ -524,13 +570,41 @@ func VerifyRequest(provider string, secret string, headers http.Header, payload 
 		}
 		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Twitch HMAC digest mismatch"}
 
-	case ProviderGitLab:
+	case ProviderGitLab, ProviderTelegram:
 		a := sha256.Sum256([]byte(rawSig))
 		b := sha256.Sum256([]byte(secret))
 		if hmac.Equal(a[:], b[:]) {
-			return VerifyResult{Valid: true, Reason: "verified", Details: "Valid GitLab webhook token"}
+			return VerifyResult{Valid: true, Reason: "verified", Details: fmt.Sprintf("Valid %s secret token", norm)}
 		}
-		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "GitLab token mismatch"}
+		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Secret token mismatch"}
+
+	case ProviderVercel:
+		trimmed := rawSig
+		if idx := strings.Index(trimmed, "="); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[idx+1:])
+		}
+		dec, err := hex.DecodeString(trimmed)
+		if err != nil || len(dec) != sha1.Size {
+			return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Malformed Vercel HMAC-SHA1 hex"}
+		}
+		mac := hmac.New(sha1.New, []byte(secret))
+		mac.Write(payload)
+		if hmac.Equal(dec, mac.Sum(nil)) {
+			return VerifyResult{Valid: true, Reason: "verified", Details: "Valid Vercel HMAC-SHA1 signature"}
+		}
+		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Vercel HMAC-SHA1 mismatch"}
+
+	case ProviderTwilio:
+		dec, err := base64.StdEncoding.DecodeString(rawSig)
+		if err != nil || len(dec) != sha1.Size {
+			return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Malformed Twilio Base64 SHA-1 signature"}
+		}
+		mac := hmac.New(sha1.New, []byte(secret))
+		mac.Write(payload)
+		if hmac.Equal(dec, mac.Sum(nil)) {
+			return VerifyResult{Valid: true, Reason: "verified", Details: "Valid Twilio HMAC-SHA1 signature"}
+		}
+		return VerifyResult{Valid: false, Reason: "signature_invalid", Details: "Twilio HMAC-SHA1 mismatch"}
 
 	default:
 		trimmed := rawSig

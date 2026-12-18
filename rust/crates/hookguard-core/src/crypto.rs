@@ -25,6 +25,10 @@ pub enum Provider {
     Twitch,
     Gitlab,
     Sentry,
+    Vercel,
+    Twilio,
+    Telegram,
+    Bitbucket,
     Agent,
 }
 
@@ -36,13 +40,18 @@ impl Provider {
             "github" => Some(Self::Github),
             "shopify" => Some(Self::Shopify),
             "slack" => Some(Self::Slack),
-            "standard_webhooks" | "standard-webhooks" | "svix" => Some(Self::StandardWebhooks),
+            "standard_webhooks" | "standard-webhooks" | "svix" | "resend" | "clerk" | "openai"
+            | "supabase" => Some(Self::StandardWebhooks),
             "linear" => Some(Self::Linear),
             "discord" => Some(Self::Discord),
             "paddle" => Some(Self::Paddle),
             "twitch" => Some(Self::Twitch),
             "gitlab" => Some(Self::Gitlab),
             "sentry" => Some(Self::Sentry),
+            "vercel" => Some(Self::Vercel),
+            "twilio" => Some(Self::Twilio),
+            "telegram" => Some(Self::Telegram),
+            "bitbucket" => Some(Self::Bitbucket),
             "agent" => Some(Self::Agent),
             _ => None,
         }
@@ -62,6 +71,10 @@ impl Provider {
             Self::Twitch => "twitch",
             Self::Gitlab => "gitlab",
             Self::Sentry => "sentry",
+            Self::Vercel => "vercel",
+            Self::Twilio => "twilio",
+            Self::Telegram => "telegram",
+            Self::Bitbucket => "bitbucket",
             Self::Agent => "agent",
         }
     }
@@ -79,6 +92,10 @@ impl Provider {
             Self::Twitch => "Twitch-Eventsub-Message-Signature",
             Self::Gitlab => "X-Gitlab-Token",
             Self::Sentry => "Sentry-Hook-Signature",
+            Self::Vercel => "x-vercel-signature",
+            Self::Twilio => "X-Twilio-Signature",
+            Self::Telegram => "X-Telegram-Bot-Api-Secret-Token",
+            Self::Bitbucket => "X-Hub-Signature",
             Self::Generic | Self::Agent => "X-HookGuard-Signature-256",
         }
     }
@@ -165,6 +182,7 @@ pub struct Verifier {
     has_secret: bool,
     tolerance_sec: i64,
     hmac_key: Option<hmac::Key>,
+    hmac_sha1_key: Option<hmac::Key>,
     ed_pub: Option<[u8; 32]>,
     ed_fallback_pub: Option<[u8; 32]>,
     gitlab_digest: [u8; 32],
@@ -180,6 +198,7 @@ impl Verifier {
                 has_secret: false,
                 tolerance_sec: tol,
                 hmac_key: None,
+                hmac_sha1_key: None,
                 ed_pub: None,
                 ed_fallback_pub: None,
                 gitlab_digest: [0u8; 32],
@@ -187,6 +206,7 @@ impl Verifier {
         }
 
         let mut hmac_key = None;
+        let mut hmac_sha1_key = None;
         let mut ed_pub = None;
         let mut ed_fallback_pub = None;
         let mut gitlab_digest = [0u8; 32];
@@ -213,9 +233,15 @@ impl Verifier {
                     ed_fallback_pub = Some(arr);
                 }
             }
-            Provider::Gitlab => {
+            Provider::Gitlab | Provider::Telegram => {
                 let d = digest::digest(&SHA256, trimmed.as_bytes());
                 gitlab_digest.copy_from_slice(d.as_ref());
+            }
+            Provider::Vercel | Provider::Twilio => {
+                hmac_sha1_key = Some(hmac::Key::new(
+                    hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                    trimmed.as_bytes(),
+                ));
             }
             _ => {
                 hmac_key = Some(hmac::Key::new(hmac::HMAC_SHA256, trimmed.as_bytes()));
@@ -227,6 +253,7 @@ impl Verifier {
             has_secret: true,
             tolerance_sec: tol,
             hmac_key,
+            hmac_sha1_key,
             ed_pub,
             ed_fallback_pub,
             gitlab_digest,
@@ -550,16 +577,62 @@ impl Verifier {
                 }
             }
 
-            Provider::Gitlab => {
+            Provider::Gitlab | Provider::Telegram => {
                 let cand = digest::digest(&SHA256, raw_sig.as_bytes());
                 if bool::from(cand.as_ref().ct_eq(&self.gitlab_digest)) {
-                    VerifyResult::ok("verified", "Valid GitLab webhook token")
+                    let msg = if self.provider == Provider::Telegram {
+                        "Valid Telegram secret token"
+                    } else {
+                        "Valid GitLab webhook token"
+                    };
+                    VerifyResult::ok("verified", msg)
                 } else {
-                    VerifyResult::err("signature_invalid", "GitLab token mismatch")
+                    VerifyResult::err("signature_invalid", "Secret token mismatch")
                 }
             }
 
-            Provider::Github | Provider::Linear | Provider::Sentry | Provider::Generic | Provider::Agent => {
+            Provider::Vercel => {
+                let hex_part = match raw_sig.split_once('=') {
+                    Some((_, rhs)) => rhs.trim(),
+                    None => raw_sig,
+                };
+                let mut dec = [0u8; 20];
+                if !decode_hex_20(hex_part.as_bytes(), &mut dec) {
+                    return VerifyResult::err("signature_invalid", "Malformed Vercel HMAC-SHA1 hex");
+                }
+                let Some(key) = self.hmac_sha1_key.as_ref() else {
+                    return VerifyResult::err("invalid_secret", "Invalid Vercel signing secret");
+                };
+                let expected = hmac::sign(key, payload);
+                if bool::from(dec.as_slice().ct_eq(expected.as_ref())) {
+                    VerifyResult::ok("verified", "Valid Vercel HMAC-SHA1 signature")
+                } else {
+                    VerifyResult::err("signature_invalid", "Vercel HMAC-SHA1 digest mismatch")
+                }
+            }
+
+            Provider::Twilio => {
+                let mut dec = [0u8; 20];
+                if !decode_b64_20(raw_sig.as_bytes(), &mut dec) {
+                    return VerifyResult::err("signature_invalid", "Malformed Twilio Base64 SHA-1 signature");
+                }
+                let Some(key) = self.hmac_sha1_key.as_ref() else {
+                    return VerifyResult::err("invalid_secret", "Invalid Twilio auth token");
+                };
+                let expected = hmac::sign(key, payload);
+                if bool::from(dec.as_slice().ct_eq(expected.as_ref())) {
+                    VerifyResult::ok("verified", "Valid Twilio HMAC-SHA1 signature")
+                } else {
+                    VerifyResult::err("signature_invalid", "Twilio HMAC-SHA1 digest mismatch")
+                }
+            }
+
+            Provider::Github
+            | Provider::Linear
+            | Provider::Sentry
+            | Provider::Bitbucket
+            | Provider::Generic
+            | Provider::Agent => {
                 let hex_part = match raw_sig.split_once('=') {
                     Some((_, rhs)) => rhs.trim(),
                     None => raw_sig,
@@ -676,6 +749,19 @@ pub fn sample_payload(provider: Provider, now_unix: i64) -> Vec<u8> {
         Provider::Sentry => format!(
             r#"{{"action":"created","data":{{"issue":{{"id":"iss_{id}","title":"TimeoutError in billing webhook","level":"error"}}}}}}"#
         ),
+        Provider::Vercel => format!(
+            r#"{{"id":"uev_{id}","type":"deployment.succeeded","createdAt":{},"payload":{{"deployment":{{"id":"dpl_{id}","url":"hookguard-demo.vercel.app"}}}}}}"#,
+            now_unix * 1000
+        ),
+        Provider::Twilio => format!(
+            r#"{{"MessageSid":"SM{id}","AccountSid":"AC00000000000000000000000000000000","MessageStatus":"delivered","To":"+15550100","From":"+15550199"}}"#
+        ),
+        Provider::Telegram => format!(
+            r#"{{"update_id":{now_unix},"message":{{"message_id":42,"date":{now_unix},"text":"/status hookguard","chat":{{"id":1001,"type":"private"}}}}}}"#
+        ),
+        Provider::Bitbucket => format!(
+            r#"{{"push":{{"changes":[{{"new":{{"name":"main","target":{{"hash":"{id}"}}}}}}]}},"repository":{{"full_name":"acme/hookguard"}}}}"#
+        ),
         Provider::Agent => format!(
             r#"{{"id":"evt_{id}","type":"agent.workflow.completed","created":"{iso}","source":"hookguard.cli","data":{{"run_id":"run_{id}","status":"completed"}}}}"#
         ),
@@ -694,7 +780,7 @@ pub fn sign_request(
 ) -> Result<SignedRequest, String> {
     let mut headers = BTreeMap::new();
     headers.insert("Content-Type".to_owned(), "application/json".to_owned());
-    headers.insert("User-Agent".to_owned(), "HookGuard-CLI/0.6.0".to_owned());
+    headers.insert("User-Agent".to_owned(), "HookGuard-CLI/0.7.0".to_owned());
 
     let sig_header = provider.signature_header().to_owned();
     let ts = now_unix.to_string();
@@ -826,6 +912,36 @@ pub fn sign_request(
                 headers.insert(sig_header.clone(), hmac_hex(secret.as_bytes(), &[&payload]));
             }
         }
+        Provider::Vercel => {
+            headers.insert("x-vercel-event".to_owned(), "deployment.succeeded".to_owned());
+            if !secret.is_empty() {
+                let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes());
+                let sig = hex::encode(hmac::sign(&key, &payload).as_ref());
+                headers.insert(sig_header.clone(), sig);
+            }
+        }
+        Provider::Twilio => {
+            headers.insert("X-Twilio-Event".to_owned(), "message.delivered".to_owned());
+            if !secret.is_empty() {
+                let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes());
+                let sig = STANDARD.encode(hmac::sign(&key, &payload).as_ref());
+                headers.insert(sig_header.clone(), sig);
+            }
+        }
+        Provider::Telegram => {
+            headers.insert("X-HookGuard-Event".to_owned(), "telegram.message".to_owned());
+            if !secret.is_empty() {
+                headers.insert(sig_header.clone(), secret.to_owned());
+            }
+        }
+        Provider::Bitbucket => {
+            headers.insert("X-Event-Key".to_owned(), "repo:push".to_owned());
+            headers.insert("X-Request-UUID".to_owned(), id);
+            if !secret.is_empty() {
+                let sig = hmac_hex(secret.as_bytes(), &[&payload]);
+                headers.insert(sig_header.clone(), format!("sha256={sig}"));
+            }
+        }
         Provider::Agent => {
             headers.insert(
                 "X-Agent-Event".to_owned(),
@@ -860,6 +976,41 @@ fn from_hex_byte(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[inline]
+fn decode_hex_20(src: &[u8], dst: &mut [u8; 20]) -> bool {
+    if src.len() != 40 {
+        return false;
+    }
+    for i in 0..20 {
+        let Some(hi) = from_hex_byte(src[i * 2]) else {
+            return false;
+        };
+        let Some(lo) = from_hex_byte(src[i * 2 + 1]) else {
+            return false;
+        };
+        dst[i] = (hi << 4) | lo;
+    }
+    true
+}
+
+#[inline]
+fn decode_b64_20(src: &[u8], dst: &mut [u8; 20]) -> bool {
+    if src.len() < 26 || src.len() > 32 {
+        return false;
+    }
+    let mut out = [0u8; 32];
+    let dec = STANDARD
+        .decode_slice(src, &mut out)
+        .or_else(|_| STANDARD_NO_PAD.decode_slice(src, &mut out));
+    match dec {
+        Ok(20) => {
+            dst.copy_from_slice(&out[..20]);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -936,7 +1087,7 @@ mod tests {
     use crate::now_unix_secs;
 
     #[test]
-    fn verify_all_12_providers_roundtrip_and_tamper_reject() {
+    fn verify_all_16_providers_roundtrip_and_tamper_reject() {
         let providers = [
             Provider::Stripe,
             Provider::Github,
@@ -949,6 +1100,10 @@ mod tests {
             Provider::Twitch,
             Provider::Gitlab,
             Provider::Sentry,
+            Provider::Vercel,
+            Provider::Twilio,
+            Provider::Telegram,
+            Provider::Bitbucket,
             Provider::Generic,
         ];
         let now = now_unix_secs();
@@ -972,12 +1127,12 @@ mod tests {
 
             let mut bad_payload = payload.clone();
             bad_payload.push(b' ');
-            if p != Provider::Gitlab {
+            if p != Provider::Gitlab && p != Provider::Telegram {
                 let bad = verifier.verify_fast(sig, ts, mid, &bad_payload, now);
                 assert!(!bad.valid, "provider {} accepted tampered payload", p.as_str());
             } else {
                 let bad = verifier.verify_fast("wrong-token", ts, mid, &payload, now);
-                assert!(!bad.valid, "gitlab accepted wrong token");
+                assert!(!bad.valid, "{} accepted wrong token", p.as_str());
             }
         }
     }

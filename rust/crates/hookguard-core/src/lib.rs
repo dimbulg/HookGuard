@@ -1,6 +1,9 @@
 pub mod crypto;
 pub mod filter;
 pub mod guard;
+pub mod otel;
+pub mod portal;
+pub mod sinks;
 pub mod ssrf;
 pub mod transform;
 pub mod wal;

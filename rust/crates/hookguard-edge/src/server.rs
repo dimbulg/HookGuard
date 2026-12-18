@@ -1252,6 +1252,7 @@ fn write_response_bytes(out: &mut Vec<u8>, resp: &Response, close_conn: bool) {
 fn status_line(code: u16) -> &'static [u8] {
     match code {
         200 => b"HTTP/1.1 200 OK\r\n",
+        201 => b"HTTP/1.1 201 Created\r\n",
         202 => b"HTTP/1.1 202 Accepted\r\n",
         204 => b"HTTP/1.1 204 No Content\r\n",
         400 => b"HTTP/1.1 400 Bad Request\r\n",

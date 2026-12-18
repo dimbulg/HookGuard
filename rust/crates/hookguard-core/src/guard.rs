@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Condvar, Mutex, RwLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 // --- Per-Endpoint Circuit Breaker ---
@@ -144,6 +145,75 @@ impl TokenBucket {
         } else {
             false
         }
+    }
+
+    /// Blocks smoothly until 1 delivery pacing token is available (protects
+    /// fragile downstream databases from webhook traffic spikes, like Hookdeck).
+    pub fn wait_and_take(&self) {
+        loop {
+            let sleep_dur = {
+                let mut g = self.inner.lock().unwrap();
+                let now = Instant::now();
+                let elapsed = now.saturating_duration_since(g.last_refill).as_secs_f64();
+                if elapsed > 0.0 {
+                    g.tokens = (g.tokens + elapsed * self.rate).min(self.burst);
+                    g.last_refill = now;
+                }
+                if g.tokens >= 1.0 {
+                    g.tokens -= 1.0;
+                    return;
+                }
+                let need = 1.0 - g.tokens;
+                Duration::from_secs_f64((need / self.rate).clamp(0.001, 1.0))
+            };
+            thread::sleep(sleep_dur);
+        }
+    }
+}
+
+/// Per-endpoint in-flight concurrency limiter (semaphore) guaranteeing no more
+/// than `max_in_flight` concurrent deliveries hit a downstream service at once.
+pub struct ConcurrencyCap {
+    max: usize,
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+pub struct ConcurrencyGuard<'a> {
+    cap: &'a ConcurrencyCap,
+}
+
+impl Drop for ConcurrencyGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.cap.active.lock().unwrap();
+        *g = g.saturating_sub(1);
+        self.cap.cv.notify_one();
+    }
+}
+
+impl ConcurrencyCap {
+    pub fn new(max_in_flight: usize) -> Option<Self> {
+        if max_in_flight == 0 {
+            return None;
+        }
+        Some(Self {
+            max: max_in_flight,
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub fn acquire(&self) -> ConcurrencyGuard<'_> {
+        let mut g = self.active.lock().unwrap();
+        while *g >= self.max {
+            g = self.cv.wait(g).unwrap();
+        }
+        *g += 1;
+        ConcurrencyGuard { cap: self }
+    }
+
+    pub fn in_flight(&self) -> usize {
+        *self.active.lock().unwrap()
     }
 }
 

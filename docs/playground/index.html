@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>HookGuard v0.6.0 — Zero-GC Rust Webhook Playground & Benchmarks</title>
+<title>HookGuard v0.7.0 — Bidirectional Zero-GC Rust Webhook OS Playground</title>
 <style>
   :root {
     --bg: #070709;
@@ -137,13 +137,13 @@
     <div class="brand">
       <div class="logo">HG</div>
       <div class="title">
-        <h1>HookGuard v0.6.0 — Zero-GC Rust Interactive Playground</h1>
-        <p>Zero-backend browser workbench · Real WebCrypto HMAC-SHA256 · 11-Op Filter + Edge Payload Transforms · Reproducible M2 Benchmarks</p>
+        <h1>HookGuard v0.7.0 — Bidirectional Zero-GC Webhook OS</h1>
+        <p>Zero-backend browser workbench · 16 Providers (WebCrypto HMAC-SHA256/SHA1) · Filter + Edge Transforms · Outbound WaaS + Portal + Event Sinks · M2 Benchmarks</p>
       </div>
     </div>
     <div class="badges">
-      <span class="pill lime">2.6 MB Rust Binary</span>
-      <span class="pill">Zero GC · 0 Errors</span>
+      <span class="pill lime">2.8 MB Rust Binary · MIT</span>
+      <span class="pill">Inbound + Outbound + Portal + Sinks + OTLP</span>
       <span class="pill"><a href="https://github.com/dimbulg/HookGuard" target="_blank" rel="noopener">GitHub Repo ↗</a></span>
     </div>
   </header>
@@ -172,26 +172,31 @@
   </section>
 
   <nav class="tabs" role="tablist">
-    <button class="tab active" data-tab="crypto">1. 12-Provider Crypto Verifier</button>
+    <button class="tab active" data-tab="crypto">1. 16-Provider Crypto Verifier</button>
     <button class="tab" data-tab="transform">2. Filter &amp; Edge Transform Workbench</button>
-    <button class="tab" data-tab="bench">3. Rust v0.6.0 vs Go v0.5.0 Benchmarks</button>
-    <button class="tab" data-tab="install">4. 10-Second Install &amp; Quickstart</button>
+    <button class="tab" data-tab="waas">3. Bidirectional WaaS, Portal &amp; Sinks</button>
+    <button class="tab" data-tab="bench">4. Rust vs Go Benchmarks</button>
+    <button class="tab" data-tab="install">5. 10-Second Install &amp; Quickstart</button>
   </nav>
 
   <!-- TAB 1: CRYPTO VERIFIER -->
   <section id="tab-crypto" class="panel active">
     <div class="grid-2">
       <div>
-        <label for="c-provider">Webhook Provider (12 Supported in HookGuard)</label>
+        <label for="c-provider">Webhook Provider (16 Built-in + Standard Webhooks Ecosystem)</label>
         <select id="c-provider">
           <option value="stripe">Stripe (Stripe-Signature: t=...,v1=...)</option>
           <option value="github">GitHub (X-Hub-Signature-256: sha256=...)</option>
           <option value="shopify">Shopify (X-Shopify-Hmac-Sha256: base64)</option>
           <option value="slack">Slack (X-Slack-Signature: v0=... + replay ts)</option>
-          <option value="standard_webhooks">Standard Webhooks v1 (webhook-signature: v1,...)</option>
+          <option value="standard_webhooks">Standard Webhooks v1 / Svix / Resend / Clerk / OpenAI</option>
           <option value="linear">Linear (Linear-Signature: hex)</option>
           <option value="paddle">Paddle (Paddle-Signature: ts=...;h1=...)</option>
           <option value="twitch">Twitch EventSub (Twitch-Eventsub-Message-Signature)</option>
+          <option value="vercel">Vercel (x-vercel-signature: HMAC-SHA1 hex)</option>
+          <option value="twilio">Twilio (X-Twilio-Signature: HMAC-SHA1 base64)</option>
+          <option value="telegram">Telegram Bot (X-Telegram-Bot-Api-Secret-Token)</option>
+          <option value="bitbucket">Bitbucket Cloud (X-Hub-Signature: sha256=...)</option>
           <option value="sentry">Sentry (Sentry-Hook-Signature: hex)</option>
           <option value="gitlab">GitLab (X-Gitlab-Token: constant-time)</option>
           <option value="generic">Generic HMAC-SHA256 (X-HookGuard-Signature)</option>
@@ -299,7 +304,56 @@
     </div>
   </section>
 
-  <!-- TAB 3: BENCHMARKS -->
+  <!-- TAB 3: BIDIRECTIONAL WAAS, PORTAL & SINKS -->
+  <section id="tab-waas" class="panel">
+    <p style="margin-top:0; color:var(--muted); font-size:13.5px;">
+      Everything Convoy charges <strong>$999/mo</strong> for, Hookdeck charges <strong>$499/mo</strong> for, and Svix charges <strong>$490/mo</strong> for — shipped in one <strong>2.8 MB MIT Zero-GC Rust binary</strong> with zero paywalls.
+    </p>
+    <div class="grid-2">
+      <div>
+        <label>1. Outbound WaaS Publish API (Replaces Svix &amp; Convoy)</label>
+        <pre class="code">curl -X POST http://localhost:8080/o/publish \
+  -H "Authorization: Bearer $HOOKGUARD_PUBLISH_KEY" \
+  -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "tenant_id": "org_acme",
+    "event_type": "invoice.paid",
+    "idempotency_key": "inv_999",
+    "payload": { "invoice_id": "inv_999", "amount_cents": 49900 }
+  }'</pre>
+
+        <label style="margin-top:14px;">2. White-Label Embeddable Customer Portal (Replaces $999/mo Portal Links)</label>
+        <pre class="code">curl -X POST http://localhost:4040/api/portal-sessions \
+  -H "Authorization: Bearer $HOOKGUARD_PORTAL_ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "tenant_id": "org_acme",
+    "brand_name": "Acme Cloud Webhooks",
+    "accent_color": "#38bdf8",
+    "ttl_sec": 3600
+  }'
+# Returns signed hg_ptl_... token, portal_url &amp; ready-to-embed &lt;iframe&gt;</pre>
+      </div>
+      <div>
+        <label>3. Multi-Destination Event Sinks (Replaces Hookdeck Outpost)</label>
+        <pre class="code"># Mix HTTP webhooks + cloud queues + brokers in any route or fanout:
+https://api.customer.com/webhooks        # Standard Webhooks v1 + SSRF + Retry-After
+sqs+https://sqs.us-east-1.amazonaws.com/123456789012/events   # Native AWS SigV4
+redis://redis.internal:6379/billing_stream                     # Native RESP2 XADD
+nats://nats.internal:4222/billing.invoices                     # Native NATS PUB
+file:///var/log/hookguard/events.ndjson                        # Atomic NDJSON sink
+slack://hooks.slack.com/services/... | discord://discord.com/api/webhooks/...</pre>
+
+        <label style="margin-top:14px;">4. Native OpenTelemetry OTLP/HTTP + Downstream Pacing</label>
+        <pre class="code">OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 \
+hookguard serve --config hookguard.endpoints.json --data ./wal
+# Per-endpoint: delivery_rate_per_sec, max_in_flight, auto_disable_after, Retry-After</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: BENCHMARKS -->
   <section id="tab-bench" class="panel">
     <p style="margin-top:0; color:var(--muted); font-size:13.5px;">
       Measured on <strong>Apple M2 (macos/aarch64 · 8 CPUs)</strong> with <strong>real TCP loopback</strong>, <strong>real Stripe HMAC-SHA256 verification</strong> + replay check on every request, cryptographic sanity assertion (<code>valid=202</code>, <code>tampered=401</code>), <code>511 B</code> JSON payload, and <strong>0 errors</strong>.
@@ -388,9 +442,12 @@ document.querySelectorAll('.tab').forEach(btn => {
   });
 });
 
-async function hmacSha256(secretBytes, messageBytes) {
-  const key = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+async function hmacDigest(algo, secretBytes, messageBytes) {
+  const key = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: algo }, false, ['sign']);
   return new Uint8Array(await crypto.subtle.sign('HMAC', key, messageBytes));
+}
+async function hmacSha256(secretBytes, messageBytes) {
+  return hmacDigest('SHA-256', secretBytes, messageBytes);
 }
 function toHex(bytes) { return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join(''); }
 function toB64(bytes) { let s = ''; bytes.forEach(b => s += String.fromCharCode(b)); return btoa(s); }
@@ -432,6 +489,21 @@ async function computeHeader(provider, secret, bodyStr, ts) {
   }
   if (provider === 'gitlab') {
     return { name: 'X-Gitlab-Token', value: secret };
+  }
+  if (provider === 'telegram') {
+    return { name: 'X-Telegram-Bot-Api-Secret-Token', value: secret };
+  }
+  if (provider === 'vercel') {
+    const mac = await hmacDigest('SHA-1', secBytes, bodyBytes);
+    return { name: 'x-vercel-signature', value: toHex(mac) };
+  }
+  if (provider === 'twilio') {
+    const mac = await hmacDigest('SHA-1', secBytes, bodyBytes);
+    return { name: 'X-Twilio-Signature', value: toB64(mac) };
+  }
+  if (provider === 'bitbucket') {
+    const mac = await hmacSha256(secBytes, bodyBytes);
+    return { name: 'X-Hub-Signature', value: `sha256=${toHex(mac)}` };
   }
   const mac = await hmacSha256(secBytes, bodyBytes);
   const map = { linear: 'Linear-Signature', sentry: 'Sentry-Hook-Signature', generic: 'X-HookGuard-Signature' };

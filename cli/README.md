@@ -1,7 +1,7 @@
 # HookGuard CLI (`hookguard`)
 
 Zero-GC **2.6 MB** Rust flagship single binary (with Go companion source in `cli/`) containing:
-- **`hookguard serve`** — zero-infra standalone production webhook gateway powered by the thread-per-core `mio` + SIMD `memchr` HTTP/1.1 engine (**3.70M req/s** verified edge / **1.36M req/s** AES-256-GCM `fsync` WAL / **599K req/s** `F_FULLFSYNC`), non-blocking **AES-256-GCM** encrypted hardware-CRC32C WAL with automatic **`SIGKILL` (`kill -9`)** pending-event redelivery (**55ms** recovery), 11-operator zero-alloc JSON dot-path filtering, **declarative edge payload transforms** (`redact_fields`, `drop_fields`, `pick_fields`, `rename_fields`, `set_fields`), sub-10ns SSRF guard + DNS-rebinding protection, per-route rate limiters & circuit breakers, Slack/Discord/PagerDuty ops alerts, **`SIGHUP` zero-downtime hot reload**, Prometheus `/metrics`, and an embedded Obsidian Control Plane UI (`:4040`).
+- **`hookguard serve`** — zero-infra standalone **Bidirectional Webhook OS** powered by the thread-per-core `mio` + SIMD `memchr` HTTP/1.1 engine (**3.70M req/s** verified edge / **1.36M req/s** AES-256-GCM `fsync` WAL / **599K req/s** `F_FULLFSYNC`), **16 built-in inbound providers**, **Outbound WaaS (`POST /o/publish`)**, **White-Label Embeddable Customer Portal (`GET /portal`)**, **Multi-Destination Event Sinks** (`https://`, `sqs+https://` AWS SigV4, `redis://`, `nats://`, `file://`, `slack://`, `discord://`), **native OpenTelemetry OTLP/HTTP + W3C `traceparent`**, downstream pacing (`delivery_rate_per_sec`, `max_in_flight`, `Retry-After`, poison `auto_disable_after`), `SIGHUP` hot reload, Prometheus `/metrics`, and embedded Obsidian Control Plane UI (`:4040`).
 - **`hookguard dev --public`** — local multi-route webhook gateway + `:4040` Obsidian live inspector UI + **1-command zero-account public HTTPS tunnel** (Cloudflare Quick Tunnel / SSH fallback) so real Stripe/GitHub/Shopify webhooks hit `localhost` in 5 seconds.
 - **`hookguard bench`** — built-in HTTP/1.1 + hardware `ring` crypto + strict `fsync` / `F_FULLFSYNC` / `async` WAL benchmark with automatic `valid=202 / tampered=401` crypto sanity verification, `--pipeline` tuning, live `--url` load testing, and **`--chaos`** live `SIGKILL` (`kill -9`) zero-loss proof.
 - **`hookguard trigger` / `verify`** — 12-provider cryptographic signing and offline verification (including Discord Ed25519).
@@ -92,6 +92,10 @@ hookguard serve \
 | `--shards` | `0` (auto) | WAL lanes (`0` = 1 unified fsync coalescer for strict sync, multi-lane for `async`) |
 | `--allow-localhost` | `false` | Permits forwarding to localhost/RFC1918 targets (strict SSRF + DNS-rebinding guard is ON by default) |
 | `--alert-webhook` | `$HOOKGUARD_ALERT_WEBHOOK` | SSRF-safe Slack, Discord, PagerDuty, or generic ops alert webhook URL |
+| `--otlp-endpoint` | `$OTEL_EXPORTER_OTLP_ENDPOINT` | OpenTelemetry OTLP/HTTP JSON collector URL (e.g. `http://otel-collector:4318`) |
+| `--publish-key` | `$HOOKGUARD_PUBLISH_KEY` | Bearer/header API key protecting Bidirectional Outbound `POST /o/publish` |
+| `--portal-secret` | `$HOOKGUARD_PORTAL_SECRET` | HMAC-SHA256 signing key for tenant-scoped Embeddable Customer Portal tokens |
+| `--portal-admin-key` | `$HOOKGUARD_PORTAL_ADMIN_KEY` | Bearer/header key protecting `POST /api/portal-sessions` |
 | `--no-ui` / `--quiet` | `false` | Headless sidecar mode (disables `:4040` UI / per-request access logs) |
 
 ### Declarative Edge Payload Transforms (`transform_rules`)
