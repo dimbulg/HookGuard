@@ -29,7 +29,11 @@ Producer (Stripe/GitHub/Shopify/Slack/Std Webhooks/Linear)
 - `ingress/` — Go HTTP receiver (`POST /i/{slug}`), zero-alloc 12-provider cryptographic verification (`providers.go`, `crypto_fast.go`: Stripe, GitHub, Shopify, Slack, Standard Webhooks, Linear, Discord Ed25519, Paddle, Twitch EventSub, GitLab, Sentry, Generic) with timestamp replay protection & key-rotation grace window, 64-shard edge idempotency deduplication (`dedupe.go`), singleflight policy cache, cached AES-256-GCM encryption, adaptive group-commit PostgreSQL `UNNEST` + Redis pipelined `XADD` batcher (`batcher.go`), and recovery worker.
 - `forwarder/` — Go worker consuming `events_queue`, zero-alloc precompiled byte-level JSON dot-path filter engine (`filter.go`, terminal `FILTERED` status), AES-256-GCM encrypted outbound custom headers, per-endpoint delivery timeouts, 12 ns `net/netip` SSRF guard (`perf_fast.go`), unified Standard Webhooks v1.0 outbound signing (`signing.go`), HTTP/2 keep-alive pooling, cached fanout targets, coalesced batch `XACK`, circuit breaker, exponential retry ZSET scheduler, DLQ writer, SSRF-safe Slack/Discord/PagerDuty ops alert sinks (`alerts.go`), and Prometheus metrics.
 - `cron/` — Go retention worker cleaning up expired payload partitions (`event_payloads_*`, treating `SUCCESS`, `FAILED`, and `FILTERED` as terminal) and audit rows.
-- `cli/` — Zero-dependency 6.8 MB Go CLI (`hookguard`) featuring `hookguard serve` (standalone production gateway powered by zero-alloc `internal/fastedge/` HTTP/1.1 engine, crash-safe AES-256-GCM hardware-CRC32C WAL + state-machine recovery in `internal/wal/`, 11-op JSON filter + 12 ns SSRF guard + circuit breaker + rate limiter + `SIGHUP` hot reload + embedded Obsidian Control Plane UI in `internal/devserver/`), `hookguard bench` (built-in pipelined HTTP + crypto + WAL benchmark + `--chaos` `SIGKILL` zero-loss proof in `internal/bench/`), `hookguard dev`, `trigger`, `verify`, GitOps `export` / `apply`, and control-plane commands.
+- `rust/` — **Flagship Zero-GC Rust workspace (`v0.6.0`)** producing the 2.6 MB `hookguard` binary (`hookguard-core` hardware-assembly `ring` 12-provider crypto + vectored CRC32C/AES-256-GCM WAL + 11-op JSON filter + declarative edge payload transforms + sub-10ns SSRF guard; `hookguard-edge` thread-per-core `mio` + SIMD `memchr` HTTP/1.1 engine with non-blocking reactor WAL commits; `hookguard-cli` with `serve`, `dev --public`, `bench --chaos`, embedded Obsidian UI, and control-plane commands).
+- `formal/rattle/` — Formal `requires`/`ensures` security & durability specifications (Anthropic Rattle / AnTT notation) for SSRF CIDR blocking, binary WAL frame layout, and constant-time Stripe replay verification.
+- `docs/playground/index.html` — Single-file zero-backend interactive browser playground (WebCrypto 12-provider verifier, 11-op Filter + Edge Transform workbench, and benchmark explorer).
+- `Dockerfile.standalone` — Multi-arch standalone Rust gateway container (`ghcr.io/dimbulg/hookguard-standalone`).
+- `cli/` — Pure-Go companion CLI (`cli/v0.6.0` submodule) with stdlib `fastedge`, WAL, `dev`, `trigger`, `verify`, GitOps `export` / `apply`, and control-plane commands.
 - `management/` — Next.js 15 App Router UI (unified dark obsidian console: Dashboard, Endpoint Explorer, Interactive Playground + Live Filter Simulator, DLQ Inbox, Audit Trail) + RBAC/multi-tenant REST API (`GET/POST /api/endpoints`, `GET/PATCH/DELETE /api/endpoints/{id}`, `GET /api/endpoints/export`, `POST /api/endpoints/sync`, `POST /api/playground/simulate`, guarded replay, local SRE heuristic + multi-provider AI DLQ triage).
 - `mcp/` — Universal TypeScript stdio MCP server (`@hookguard/mcp-server`) exposing 10 read-only and 5 single-item `confirm: true`-guarded mutating tools.
 - `sdk/typescript/`, `sdk/go/`, `sdk/python/` — Zero-dependency typed SDKs + Standard Webhooks v1.0 verifiers.
@@ -46,7 +50,10 @@ Producer (Stripe/GitHub/Shopify/Slack/Std Webhooks/Linear)
 ./scripts/ci/check_english_only.sh
 ./scripts/ci/check_docs_links.sh
 
-# 2. Go services, CLI & Go SDK (Go 1.24+)
+# 2. Rust Zero-GC workspace (Rust 1.83+)
+(cd rust && cargo test --workspace && cargo build --release --bin hookguard)
+
+# 3. Go services, CLI & Go SDK (Go 1.24+)
 (cd ingress && go vet ./... && go test ./...)
 (cd forwarder && go vet ./... && go test ./...)
 (cd cron && go vet ./... && go test ./...)

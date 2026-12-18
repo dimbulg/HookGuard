@@ -1,0 +1,86 @@
+// HookGuard Formal Specification: Crash-Safe Binary WAL Frame & Torn-Tail Healing
+// Mirrors: rust/crates/hookguard-core/src/wal.rs
+//          cli/internal/wal/wal.go
+//
+// Binary frame layout (20-byte fixed header + variable body):
+//   [0..2)   Magic bytes:  0x48 ('H'), 0x47 ('G')
+//   [2]      Format ver:   1 = plain CRC32C, 2 = AES-256-GCM + CRC32C
+//   [3]      Record type:  1 = Event, 2 = Attempt, 3 = DLQ, 4 = Delivered, 5 = Filtered
+//   [4..8)   Payload len:  u32 little-endian (bounded <= 16 MiB)
+//   [8..12)  CRC32C:       u32 little-endian Castagnoli checksum over [2..8) || [12..20) || body
+//   [12..20) Timestamp ns: i64 little-endian monotonic/wall timestamp
+//   [20..20+len) Body:     raw payload (ver=1) or [12B nonce || ciphertext || 16B GCM tag] (ver=2)
+
+module hookguard.formal.wal_frame;
+
+const MAGIC_0: u8          = 0x48u8;
+const MAGIC_1: u8          = 0x47u8;
+const HEADER_BYTES: u64    = 20u64;
+const FORMAT_PLAIN: u8     = 1u8;
+const FORMAT_ENCRYPTED: u8 = 2u8;
+const AES_OVERHEAD: u64    = 28u64; // 12-byte nonce + 16-byte GCM auth tag
+const MAX_PAYLOAD: u64     = 16777216u64; // 16 MiB
+
+pure fn is_valid_version(ver: u8) -> bool {
+    ver == FORMAT_PLAIN || ver == FORMAT_ENCRYPTED
+}
+
+pure fn is_valid_record_type(rec_type: u8) -> bool {
+    rec_type >= 1u8 && rec_type <= 5u8
+}
+
+/// Validates WAL frame header metadata and computes exact total frame span
+/// without integer overflow.
+fn validate_header_bounds(
+    m0: u8,
+    m1: u8,
+    ver: u8,
+    rec_type: u8,
+    body_len: u32,
+    offset: u64,
+    file_len: u64
+) -> (bool, u64)
+    requires(offset <= file_len)
+    ensures(result.0 == true ==> (m0 == MAGIC_0 && m1 == MAGIC_1))
+    ensures(result.0 == true ==> is_valid_version(ver))
+    ensures(result.0 == true ==> is_valid_record_type(rec_type))
+    ensures(result.0 == true ==> (body_len as u64) <= MAX_PAYLOAD)
+    ensures(result.0 == true ==> (ver == FORMAT_ENCRYPTED ==> (body_len as u64) >= AES_OVERHEAD))
+    ensures(result.0 == true ==> result.1 == offset + HEADER_BYTES + (body_len as u64))
+    ensures(result.0 == true ==> result.1 <= file_len)
+    ensures(result.0 == false ==> result.1 == offset)
+{
+    let blen: u64 = body_len as u64;
+    if m0 != MAGIC_0 || m1 != MAGIC_1 {
+        return (false, offset);
+    }
+    if !is_valid_version(ver) || !is_valid_record_type(rec_type) {
+        return (false, offset);
+    }
+    if blen > MAX_PAYLOAD {
+        return (false, offset);
+    }
+    if ver == FORMAT_ENCRYPTED && blen < AES_OVERHEAD {
+        return (false, offset);
+    }
+    let remaining: u64 = file_len - offset;
+    if remaining < HEADER_BYTES {
+        return (false, offset);
+    }
+    if remaining - HEADER_BYTES < blen {
+        return (false, offset);
+    }
+    (true, offset + HEADER_BYTES + blen)
+}
+
+/// Torn-tail recovery truncation invariant:
+/// After scanning valid CRC32C-verified frames up to `valid_offset <= file_len`,
+/// any trailing corrupted/half-written bytes from a mid-write SIGKILL or power
+/// loss are truncated cleanly at `valid_offset` without touching committed frames.
+fn compute_truncation_bytes(valid_offset: u64, file_len: u64) -> u64
+    requires(valid_offset <= file_len)
+    ensures(valid_offset + result == file_len)
+    ensures(result <= file_len)
+{
+    file_len - valid_offset
+}

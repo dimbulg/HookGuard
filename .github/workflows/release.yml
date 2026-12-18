@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   docker-images:
-    name: Publish GHCR Images
+    name: Publish GHCR Cluster Images
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -56,25 +56,170 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  docker-standalone:
+    name: Publish GHCR Standalone Rust Image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract standalone metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/hookguard-standalone
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push multi-arch standalone image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.standalone
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  rust-cli-build:
+    name: Build Zero-GC Rust CLI (${{ matrix.os_label }}_${{ matrix.arch_label }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            os_label: linux
+            arch_label: amd64
+            ext: tar.gz
+            musl: true
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            os_label: linux
+            arch_label: arm64
+            ext: tar.gz
+            musl: false
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            os_label: darwin
+            arch_label: arm64
+            ext: tar.gz
+            musl: false
+          - runner: macos-15
+            target: x86_64-apple-darwin
+            os_label: darwin
+            arch_label: amd64
+            ext: tar.gz
+            musl: false
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            os_label: windows
+            arch_label: amd64
+            ext: zip
+            musl: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl tools (Linux amd64 static build)
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        working-directory: rust
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --target ${{ matrix.target }} --bin hookguard
+
+      - name: Package release archive (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          ARCHIVE="hookguard_${VER}_${{ matrix.os_label }}_${{ matrix.arch_label }}.tar.gz"
+          mkdir -p dist/pkg
+          cp "rust/target/${{ matrix.target }}/release/hookguard" dist/pkg/hookguard
+          chmod +x dist/pkg/hookguard
+          cp LICENSE README.md dist/pkg/
+          tar -czf "dist/${ARCHIVE}" -C dist/pkg hookguard LICENSE README.md
+          ls -lh "dist/${ARCHIVE}"
+
+      - name: Package release archive (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          $archive = "hookguard_${ver}_${{ matrix.os_label }}_${{ matrix.arch_label }}.zip"
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          Copy-Item "rust/target/${{ matrix.target }}/release/hookguard.exe" dist/pkg/hookguard.exe
+          Copy-Item LICENSE, README.md dist/pkg/
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/${archive}" -Force
+          Get-Item "dist/${archive}"
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.os_label }}-${{ matrix.arch_label }}
+          path: dist/hookguard_*
+
   cli-release:
-    name: Release HookGuard CLI Binaries
+    name: Publish GitHub Release & Sync Go Submodule Tags
+    needs: [rust-cli-build]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v5
+
+      - name: Download all CLI release artifacts
+        uses: actions/download-artifact@v4
         with:
-          go-version: '1.24'
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
-        with:
-          distribution: goreleaser
-          version: '~> v2'
-          args: release --clean
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          sha256sum hookguard_* > checksums.txt
+          cat checksums.txt
+
+      - name: Create or update GitHub Release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/hookguard_* dist/checksums.txt --clobber
+          else
+            gh release create "${TAG}" dist/hookguard_* dist/checksums.txt \
+              --title "HookGuard ${TAG}" \
+              --generate-notes
+          fi
 
       - name: Sync Go Submodule Tags (cli & sdk/go)
         run: |

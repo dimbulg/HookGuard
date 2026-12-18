@@ -1,0 +1,19 @@
+# syntax=docker/dockerfile:1.7
+# Minimal multi-arch standalone HookGuard gateway powered by the Zero-GC Rust engine.
+# Zero Postgres / Zero Redis required — includes embedded crash-safe AES-256-GCM CRC32C WAL,
+# 12-provider hardware crypto, 11-op filter, edge transforms, SSRF guard, Obsidian UI & /metrics.
+
+FROM rust:1-alpine AS builder
+RUN apk add --no-cache build-base ca-certificates
+WORKDIR /src
+COPY rust/ ./rust/
+RUN cd rust && cargo build --release --bin hookguard
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates && adduser -D -u 10001 hookguard
+COPY --from=builder /src/rust/target/release/hookguard /usr/local/bin/hookguard
+USER hookguard
+WORKDIR /data
+EXPOSE 8080 4040
+ENTRYPOINT ["/usr/local/bin/hookguard"]
+CMD ["serve", "--data", "/data/wal", "--port", "8080", "--ui-port", "4040"]

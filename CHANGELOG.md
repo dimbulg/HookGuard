@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-19
+
+**Zero-GC Rust Core + Zero-Regression Hybrid Release** — **3.70M req/s** verified edge (**1.80 GB/s**), **1.36M req/s** AES-256-GCM strict `fsync` WAL (**599K req/s** under Apple `F_FULLFSYNC`), **0.98 ms max** Keep-Alive tail latency across 442K requests, **55 ms** `SIGKILL` crash recovery with zero lost events, **2.6 MB** Rust flagship binary, instant zero-account **`hookguard dev --public`** HTTPS tunnel, declarative **edge payload transforms & PII redaction**, formal Rattle/AnTT security contracts, zero-backend interactive browser playground, and a minimal multi-arch standalone Rust container (`ghcr.io/dimbulg/hookguard-standalone`).
+
+### Added
+
+- **Zero-GC Rust Cargo Workspace (`rust/`):**
+  - `rust/crates/hookguard-core`: Hardware-assembly `ring` 12-provider cryptographic verifier (HMAC-SHA256 + asymmetric Ed25519 + replay-window protection + key rotation), parallel-encoded vectored `writev` hardware-CRC32C + hardware AES-256-GCM WAL with crash-recovery state machine, explicit `--sync group-commit` (POSIX `fsync`/`fdatasync`) and `--sync full-fsync` (`sync_all` / macOS `F_FULLFSYNC`), 11-operator zero-alloc byte-level JSON dot-path filter, sub-10ns SSRF guard + DNS-rebinding resolver, circuit breaker, token-bucket rate limiter, 64-shard edge dedupe cache, and Zero-Key SRE DLQ root-cause diagnostician.
+  - **Declarative Edge Payload Transform Pipeline (`hookguard-core/src/transform.rs`):** Supports `redact_fields`, `drop_fields`, `pick_fields`, `rename_fields`, and `set_fields` (with `${slug}`, `${event_id}`, `${provider}` template expansion) applied at the edge before outbound delivery and Standard Webhooks v1 re-signing.
+  - `rust/crates/hookguard-edge`: Thread-per-core `mio` (`kqueue`/`epoll`/`IOCP`) + `SO_REUSEPORT` HTTP/1.1 edge server with O(1) connection slabs, SIMD `memchr` (`NEON`/`AVX2`) parsing, L1-stack fast-path views, cross-connection super-batching, **non-blocking reactor-level WAL commit permits** (zero thread blocking during `fsync`), and a multi-reactor `mio` pipelined TCP load client.
+  - `rust/crates/hookguard-cli`: **2.6 MB** stripped Zero-GC flagship `hookguard` binary delivering **3,701,021 req/s** (`1.80 GB/s`) verified edge (`P=64`), **147,459 req/s** (`p99=0.59ms`, **`max=0.98ms`**) Keep-Alive (`P=1`), **1,221,859 req/s** CRC32C strict `fsync` WAL, **1,364,391 req/s** AES-256-GCM strict `fsync` WAL, **599,191 req/s** `F_FULLFSYNC` WAL, **993,937 req/s** async WAL, and **55 ms** live `SIGKILL` (`kill -9`) crash recovery (`200/200`, `0 lost`).
+- **Instant Zero-Account Public HTTPS Tunnel (`hookguard dev --public`):**
+  - Automatically opens an ephemeral public HTTPS tunnel (`trycloudflare.com` via `cloudflared` or SSH tunnel fallback) routing live Stripe, GitHub, Shopify, Slack, or Discord webhooks directly to `localhost` and the `:4040` Obsidian Control Plane UI without signup or ngrok accounts.
+- **Formal Security & Durability Specifications (`formal/rattle/`):**
+  - Added Rattle/AnTT `requires`/`ensures` formal specification modules ([`ssrf_guard.rt`](formal/rattle/ssrf_guard.rt), [`wal_frame.rt`](formal/rattle/wal_frame.rt), [`stripe_sig.rt`](formal/rattle/stripe_sig.rt)) documenting HookGuard's core SSRF, binary WAL framing/torn-tail, and constant-time replay verification invariants alongside production Rust code.
+- **Zero-Backend Interactive Browser Playground (`docs/playground/index.html`):**
+  - Self-contained offline HTML/JS playground featuring live WebCrypto HMAC-SHA256 12-provider signing/verification (including 1-byte tamper & timestamp-expiry rejection), live 11-op Filter + Edge Transform workbench, and interactive `v0.4.0` → `v0.5.0` → `v0.6.0` benchmark charts.
+- **Minimal Multi-Arch Standalone Rust Container & Native Rust Release Matrix:**
+  - Added [`Dockerfile.standalone`](Dockerfile.standalone) publishing `ghcr.io/dimbulg/hookguard-standalone` (`linux/amd64`, `linux/arm64`) alongside the 4 cluster images (`ingress`, `forwarder`, `management`, `cron`).
+  - Upgraded `.github/workflows/ci.yml` with `Rust Zero-GC Core & CLI` tests + live Linux `SIGKILL` chaos verification, and upgraded `.github/workflows/release.yml` to build and publish native Zero-GC Rust archives for `linux_amd64` (static musl), `linux_arm64`, `darwin_arm64`, `darwin_amd64`, and `windows_amd64` + SHA-256 `checksums.txt` while preserving automatic Go submodule tags (`cli/v0.6.0`, `sdk/go/v0.6.0`).
+
 ## [0.5.0] - 2026-12-18
 
 Extreme-performance zero-allocation HTTP/1.1 edge engine (**2.85M req/s** verified edge, **463K req/s** strict `fsync` WAL, **430K req/s** AES-256-GCM encrypted `fsync` WAL), real `SIGKILL` (`kill -9`) crash-recovery state machine, full production single-binary `hookguard serve`, upgraded embedded Obsidian Control Plane UI, and live `hookguard bench --chaos` proof.

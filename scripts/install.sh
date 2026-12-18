@@ -108,5 +108,6 @@ case ":${PATH}:" in
     echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
     ;;
 esac
-echo "Try it in 5 seconds (zero Docker required):"
-echo "  hookguard dev --forward http://localhost:4000/webhooks --provider stripe --secret whsec_local"
+echo "Try it in 5 seconds (Zero-GC Rust binary, zero Docker required):"
+echo "  hookguard dev --public --forward http://localhost:4000/webhooks --provider stripe --secret whsec_local"
+echo "  hookguard bench && hookguard bench --chaos"

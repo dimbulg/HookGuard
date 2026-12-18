@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HookGuard — Rust Zero-GC Control Plane</title>
+<style>
+  :root {
+    --bg: #060911; --surface: #0c111d; --surface-2: #121a2b;
+    --border: #1d273e; --border-strong: #2c3a58; --text: #e6edf8; --muted: #8b9bb7;
+    --lime: #ccff00; --lime-dim: rgba(204,255,0,0.12);
+    --green: #10b981; --green-dim: rgba(16,185,129,0.14);
+    --red: #f43f5e; --red-dim: rgba(244,63,94,0.15);
+    --amber: #f59e0b; --amber-dim: rgba(245,158,11,0.15);
+    --sky: #38bdf8; --sky-dim: rgba(56,189,248,0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; -webkit-font-smoothing: antialiased; }
+  button, input, textarea { font-family: inherit; color: inherit; }
+  .num { font-variant-numeric: tabular-nums; font-family: var(--mono); }
+  .shell { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  header { background: linear-gradient(180deg, #0b1120 0%, #070b14 100%); border-bottom: 1px solid var(--border); padding: 12px 18px; display: flex; flex-direction: column; gap: 10px; flex-shrink: 0; }
+  .top-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo-mark { width: 28px; height: 28px; border-radius: 7px; background: var(--lime); color: #05080f; display: grid; place-items: center; font-weight: 900; font-family: var(--mono); font-size: 14px; box-shadow: 0 0 18px rgba(204,255,0,0.25); }
+  .brand-title { font-weight: 700; font-size: 15px; letter-spacing: -0.02em; }
+  .brand-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); background: var(--surface); color: var(--muted); font-family: var(--mono); }
+  .pill.live { border-color: rgba(204,255,0,0.35); background: var(--lime-dim); color: var(--lime); }
+  .pill.ok { border-color: rgba(16,185,129,0.35); background: var(--green-dim); color: var(--green); }
+  .pill.warn { border-color: rgba(245,158,11,0.35); background: var(--amber-dim); color: var(--amber); }
+  .pill.err { border-color: rgba(244,63,94,0.4); background: var(--red-dim); color: var(--red); }
+  .pill.sky { border-color: rgba(56,189,248,0.35); background: var(--sky-dim); color: var(--sky); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--lime); box-shadow: 0 0 8px var(--lime); animation: pulse 2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .telemetry { display: grid; grid-template-columns: repeat(6, minmax(110px, 1fr)) minmax(200px, 1.5fr); gap: 8px; }
+  @media (max-width: 1100px) { .telemetry { grid-template-columns: repeat(3, 1fr); } .spark-card { grid-column: span 3; } }
+  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; display: flex; flex-direction: column; justify-content: space-between; }
+  .kpi-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .kpi-val { font-size: 17px; font-weight: 700; margin-top: 2px; }
+  .kpi-val.lime { color: var(--lime); } .kpi-val.green { color: var(--green); } .kpi-val.red { color: var(--red); } .kpi-val.sky { color: var(--sky); }
+  .kpi-sub { font-size: 10px; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
+  .spark-card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; display: flex; flex-direction: column; gap: 4px; }
+  .spark-head { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); font-family: var(--mono); }
+  #sparkCanvas { width: 100%; height: 36px; display: block; }
+  .tabs { display: flex; align-items: center; justify-content: space-between; padding: 0 18px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .tab-list { display: flex; gap: 4px; }
+  .tab-btn { background: none; border: none; border-bottom: 2px solid transparent; padding: 10px 14px; font-size: 12px; font-weight: 600; color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; gap: 7px; }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active { color: var(--lime); border-bottom-color: var(--lime); }
+  .tab-count { font-family: var(--mono); font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+  .tab-count.alert { background: var(--red-dim); color: var(--red); border-color: rgba(244,63,94,0.4); }
+  .tab-actions { display: flex; align-items: center; gap: 8px; }
+  .btn { background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--text); padding: 5px 11px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+  .btn:hover { border-color: var(--lime); color: var(--lime); }
+  .btn.primary { background: var(--lime); color: #05080f; border-color: var(--lime); }
+  .btn.danger { border-color: rgba(244,63,94,0.45); color: var(--red); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .input, textarea { background: #070b14; border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 12px; color: var(--text); outline: none; }
+  .input:focus, textarea:focus { border-color: var(--lime); }
+  main { flex: 1; min-height: 0; overflow: hidden; display: flex; }
+  .view { display: none; width: 100%; height: 100%; }
+  .view.active { display: flex; }
+  .stream-left { width: 380px; min-width: 300px; max-width: 44%; border-right: 1px solid var(--border); display: flex; flex-direction: column; background: var(--surface); }
+  .stream-tools { padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+  .filter-chips { display: flex; gap: 5px; flex-wrap: wrap; }
+  .chip { background: var(--bg); border: 1px solid var(--border); color: var(--muted); padding: 3px 8px; border-radius: 5px; font-size: 11px; cursor: pointer; font-weight: 600; }
+  .chip.active { background: var(--lime-dim); border-color: rgba(204,255,0,0.4); color: var(--lime); }
+  .event-list { flex: 1; overflow-y: auto; }
+  .event-row { padding: 10px 12px; border-bottom: 1px solid var(--border); cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+  .event-row:hover { background: rgba(255,255,255,0.025); }
+  .event-row.selected { background: rgba(204,255,0,0.06); border-left: 3px solid var(--lime); padding-left: 9px; }
+  .event-row-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .method { font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 2px 5px; border-radius: 4px; background: var(--surface-2); color: var(--lime); }
+  .path { font-family: var(--mono); font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .event-row-meta { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .stream-right { flex: 1; overflow-y: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 16px; }
+  .empty-state { margin: auto; text-align: center; max-width: 460px; padding: 28px; background: var(--surface); border: 1px dashed var(--border-strong); border-radius: 12px; }
+  .empty-state h3 { font-size: 15px; margin-bottom: 8px; }
+  .empty-state p { color: var(--muted); line-height: 1.5; margin-bottom: 14px; }
+  .code-box { background: #05080f; border: 1px solid var(--border); border-radius: 8px; padding: 11px 13px; font-family: var(--mono); font-size: 12px; color: #c7d6f0; overflow-x: auto; white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .card-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  .kv { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+  .kv-k { font-size: 10px; text-transform: uppercase; color: var(--muted); }
+  .kv-v { font-family: var(--mono); font-size: 12px; margin-top: 3px; word-break: break-all; }
+  .attempt-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); font-family: var(--mono); font-size: 11px; }
+  .page-scroll { flex: 1; overflow-y: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 14px; }
+  .dlq-card { background: var(--surface); border: 1px solid rgba(244,63,94,0.35); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .diag-box { background: rgba(245,158,11,0.07); border: 1px solid rgba(245,158,11,0.3); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .diag-box ul { margin-left: 16px; line-height: 1.5; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  td { padding: 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .sim-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  @media (max-width: 1050px) { .sim-grid { grid-template-columns: 1fr; } }
+  textarea.editor { width: 100%; min-height: 210px; font-family: var(--mono); font-size: 12px; line-height: 1.5; resize: vertical; }
+  .toast { position: fixed; bottom: 18px; right: 18px; z-index: 99; background: var(--surface-2); border: 1px solid var(--lime); color: var(--text); padding: 9px 14px; border-radius: 8px; font-size: 12px; font-weight: 600; box-shadow: 0 10px 30px rgba(0,0,0,0.45); opacity: 0; transform: translateY(8px); transition: all 0.2s; pointer-events: none; }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="top-row">
+      <div class="brand">
+        <div class="logo-mark">HG</div>
+        <div>
+          <div class="brand-title">HookGuard Control Plane</div>
+          <div class="brand-sub" id="subBanner">Connecting to Zero-GC Rust gateway...</div>
+        </div>
+      </div>
+      <div class="badges" id="headerBadges">
+        <span class="pill live"><span class="dot"></span>RUST ZERO-GC</span>
+      </div>
+    </div>
+
+    <div class="telemetry">
+      <div class="kpi"><span class="kpi-label">Live Rate</span><span class="kpi-val lime num" id="kpiRps">0 /s</span><span class="kpi-sub" id="kpiUptime">uptime 0s</span></div>
+      <div class="kpi"><span class="kpi-label">Accepted</span><span class="kpi-val num" id="kpiAccepted">0</span><span class="kpi-sub" id="kpiDedup">dedup 0 · rej 0</span></div>
+      <div class="kpi"><span class="kpi-label">Delivered</span><span class="kpi-val green num" id="kpiDelivered">0</span><span class="kpi-sub" id="kpiFailed">failed 0</span></div>
+      <div class="kpi"><span class="kpi-label">Filtered</span><span class="kpi-val sky num" id="kpiFiltered">0</span><span class="kpi-sub">0 downstream hits</span></div>
+      <div class="kpi"><span class="kpi-label">DLQ Depth</span><span class="kpi-val num" id="kpiDLQ">0</span><span class="kpi-sub" id="kpiQueue">queue 0</span></div>
+      <div class="kpi"><span class="kpi-label">CRC32C WAL</span><span class="kpi-val num" id="kpiWAL">off</span><span class="kpi-sub" id="kpiWALSub">in-memory</span></div>
+      <div class="spark-card">
+        <div class="spark-head"><span>INGEST THROUGHPUT (60s)</span><span id="sparkPeak">peak 0/s</span></div>
+        <canvas id="sparkCanvas" width="320" height="36"></canvas>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <div class="tab-list">
+      <button class="tab-btn active" data-tab="stream">Live Stream <span class="tab-count" id="cntStream">0</span></button>
+      <button class="tab-btn" data-tab="dlq">DLQ Inbox <span class="tab-count" id="cntDLQ">0</span></button>
+      <button class="tab-btn" data-tab="routes">Routes &amp; Health <span class="tab-count" id="cntRoutes">0</span></button>
+      <button class="tab-btn" data-tab="simulator">Filter &amp; Transform Simulator</button>
+    </div>
+    <div class="tab-actions">
+      <button class="btn" id="btnReloadTop" style="display:none" onclick="hotReloadConfig()">Hot Reload Config</button>
+      <a class="btn" href="/metrics" target="_blank" style="text-decoration:none">/metrics</a>
+    </div>
+  </nav>
+
+  <main>
+    <section id="view-stream" class="view active">
+      <div class="stream-left">
+        <div class="stream-tools">
+          <div style="display:flex;gap:6px">
+            <input class="input" id="searchInput" style="flex:1" placeholder="Filter by slug, ID, payload..." oninput="renderStreamList()">
+            <button class="btn danger" onclick="clearStream()">Clear</button>
+          </div>
+          <div class="filter-chips">
+            <button class="chip active" onclick="setStreamFilter('all', this)">All</button>
+            <button class="chip" onclick="setStreamFilter('verified', this)">Verified</button>
+            <button class="chip" onclick="setStreamFilter('rejected', this)">401 Rejected</button>
+            <button class="chip" onclick="setStreamFilter('filtered', this)">Filtered</button>
+            <button class="chip" onclick="setStreamFilter('dlq', this)">DLQ</button>
+          </div>
+        </div>
+        <div class="event-list" id="eventList"></div>
+      </div>
+      <div class="stream-right" id="eventDetail">
+        <div class="empty-state">
+          <h3>Waiting for webhooks</h3>
+          <p>Every inbound webhook is verified in Zero-GC Rust, committed to the hardware-CRC32C WAL before HTTP 202, and streamed here in real time.</p>
+          <div class="code-box" id="quickCmd">hookguard trigger --url http://localhost:8080/i/demo --provider stripe</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-dlq" class="view">
+      <div class="page-scroll">
+        <div class="card-head">
+          <div>
+            <h2 style="font-size:15px">Dead Letter Queue &amp; Zero-Key SRE Diagnostics</h2>
+            <div style="color:var(--muted);font-size:12px;margin-top:2px">Deterministic root-cause classification with zero external API keys. Safe 1-click replay marks WAL DELIVERED on success.</div>
+          </div>
+          <button class="btn primary" id="btnReplayAllDLQ" onclick="replayAllDLQ()">Replay All DLQ</button>
+        </div>
+        <div id="dlqContainer" style="display:flex;flex-direction:column;gap:12px"></div>
+      </div>
+    </section>
+
+    <section id="view-routes" class="view">
+      <div class="page-scroll">
+        <div class="card-head">
+          <div>
+            <h2 style="font-size:15px">Active Routes, Transforms &amp; Circuit Breakers</h2>
+            <div style="color:var(--muted);font-size:12px;margin-top:2px">Per-slug verifiers, rate limits, 11-op filters, edge payload transforms, and live circuit breaker states. Send SIGHUP or click Hot Reload for zero-downtime updates.</div>
+          </div>
+          <button class="btn primary" id="btnReloadRoutes" onclick="hotReloadConfig()">Hot Reload Manifest</button>
+        </div>
+        <div class="card" style="padding:0;overflow:hidden">
+          <table>
+            <thead><tr><th>Slug</th><th>Provider &amp; Auth</th><th>Targets</th><th>Protection, Filter &amp; Transform</th><th>Circuit Breaker</th></tr></thead>
+            <tbody id="routesTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-simulator" class="view">
+      <div class="page-scroll">
+        <div class="card-head">
+          <div>
+            <h2 style="font-size:15px">Live 11-Op Filter &amp; Edge Payload Transform Simulator</h2>
+            <div style="color:var(--muted);font-size:12px;margin-top:2px">Test zero-alloc byte-level JSON filtering and PII redaction / field reshaping directly in Rust.</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn" onclick="loadSimPreset('stripe')">Preset: Stripe PII Redact</button>
+            <button class="btn" onclick="loadSimPreset('filtered')">Preset: Filtered Noise</button>
+            <button class="btn primary" onclick="runSimulator()">Run Simulator</button>
+          </div>
+        </div>
+        <div class="sim-grid">
+          <div class="card"><span class="card-title">Filter Rules JSON</span><textarea id="simRules" class="editor"></textarea></div>
+          <div class="card"><span class="card-title">Edge Transform Rules JSON</span><textarea id="simTransform" class="editor"></textarea></div>
+          <div class="card"><span class="card-title">Inbound Webhook Payload JSON</span><textarea id="simPayload" class="editor"></textarea></div>
+        </div>
+        <div class="card" id="simResultCard" style="display:none">
+          <div class="card-head"><span class="card-title">Simulation Verdict &amp; Transformed Outbound Payload</span><span class="pill" id="simLatency">0 ns</span></div>
+          <div id="simVerdict" style="font-size:14px;font-weight:700"></div>
+          <div id="simReason" style="color:var(--muted);font-family:var(--mono);font-size:12px"></div>
+          <div class="code-box" id="simTransformed" style="display:none"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const state = { events: [], dlq: [], config: {}, selectedId: null, streamFilter: 'all', rpsHistory: new Array(60).fill(0), lastIn: null, lastTs: 0 };
+const esc = s => String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+function toast(m){ const e=document.getElementById('toast'); e.textContent=m; e.classList.add('show'); clearTimeout(window._tt); window._tt=setTimeout(()=>e.classList.remove('show'),2600); }
+
+document.querySelectorAll('.tab-btn').forEach(btn => btn.addEventListener('click', () => {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('view-' + btn.dataset.tab).classList.add('active');
+  if (btn.dataset.tab === 'dlq') fetchDLQ();
+  if (btn.dataset.tab === 'routes') fetchRoutes();
+}));
+
+function setStreamFilter(f, btn){ state.streamFilter=f; document.querySelectorAll('.chip').forEach(c=>c.classList.remove('active')); btn.classList.add('active'); renderStreamList(); }
+
+async function fetchConfig(){
+  try {
+    const c = await (await fetch('/api/config')).json();
+    state.config = c;
+    document.getElementById('subBanner').textContent = `Ingress :${c.ingress_port||8080} · UI :${c.ui_port||4040} · ${c.engine||'rust-zero-gc'}`;
+    document.getElementById('quickCmd').textContent = `hookguard trigger --url http://localhost:${c.ingress_port||8080}/i/demo --provider ${c.provider||'stripe'}`;
+    const badges = [`<span class="pill live"><span class="dot"></span>RUST ZERO-GC</span>`];
+    if (c.wal_enabled) {
+      const ws = c.wal_stats || {};
+      badges.push(`<span class="pill ok">WAL ${esc(ws.sync_mode||'group_commit')} · ${ws.shards||1}L</span>`);
+      if (ws.encrypted) badges.push(`<span class="pill sky">AES-256-GCM</span>`);
+    }
+    if (c.strict_ssrf) badges.push(`<span class="pill ok">SSRF STRICT</span>`);
+    if (c.recovered_pending > 0) badges.push(`<span class="pill warn">RECOVERED ${c.recovered_pending}</span>`);
+    document.getElementById('headerBadges').innerHTML = badges.join('');
+    document.getElementById('btnReloadTop').style.display = c.hot_reload_ready ? '' : 'none';
+    document.getElementById('btnReloadRoutes').disabled = !c.hot_reload_ready;
+  } catch(_){}
+}
+
+async function fetchStats(){
+  try {
+    const st = await (await fetch('/api/stats')).json();
+    const now = Date.now();
+    const tot = (st.webhooks_accepted||0)+(st.webhooks_filtered||0)+(st.webhooks_deduplicated||0);
+    let rps = 0;
+    if (state.lastIn !== null && now > state.lastTs) rps = Math.max(0, Math.round((tot - state.lastIn) / ((now - state.lastTs)/1000)));
+    state.lastIn = tot; state.lastTs = now;
+    state.rpsHistory.push(rps); if (state.rpsHistory.length > 60) state.rpsHistory.shift();
+    document.getElementById('kpiRps').textContent = `${rps.toLocaleString()} /s`;
+    document.getElementById('kpiUptime').textContent = `uptime ${st.uptime_sec||0}s`;
+    document.getElementById('kpiAccepted').textContent = (st.webhooks_accepted||0).toLocaleString();
+    document.getElementById('kpiDedup').textContent = `dedup ${st.webhooks_deduplicated||0} · rej ${st.webhooks_rejected||0}`;
+    document.getElementById('kpiDelivered').textContent = (st.deliveries_success||0).toLocaleString();
+    document.getElementById('kpiFailed').textContent = `failed ${st.deliveries_failed||0}`;
+    document.getElementById('kpiFiltered').textContent = (st.webhooks_filtered||0).toLocaleString();
+    const d = st.dlq_depth||0;
+    const dlqEl = document.getElementById('kpiDLQ'); dlqEl.textContent = d.toLocaleString(); dlqEl.className = 'kpi-val num' + (d>0?' red':'');
+    document.getElementById('kpiQueue').textContent = `queue ${st.queue_depth||0}`;
+    const cDlq = document.getElementById('cntDLQ'); cDlq.textContent = d; cDlq.className = 'tab-count' + (d>0?' alert':'');
+    if (st.wal) {
+      document.getElementById('kpiWAL').textContent = `${(st.wal.records_written||0).toLocaleString()} recs`;
+      document.getElementById('kpiWALSub').textContent = `${st.wal.fsync_count||0} fsync · ${(st.wal.avg_batch_size||0).toFixed(1)}/b · ${st.wal.last_fsync_micros||0}µs`;
+    }
+    drawSpark();
+  } catch(_){}
+}
+
+function drawSpark(){
+  const cv = document.getElementById('sparkCanvas'); if (!cv) return;
+  const ctx = cv.getContext('2d'), w = cv.width, h = cv.height;
+  ctx.clearRect(0,0,w,h);
+  const data = state.rpsHistory, peak = Math.max(1, ...data);
+  document.getElementById('sparkPeak').textContent = `peak ${peak.toLocaleString()}/s`;
+  const grad = ctx.createLinearGradient(0,0,0,h);
+  grad.addColorStop(0,'rgba(204,255,0,0.35)'); grad.addColorStop(1,'rgba(204,255,0,0.0)');
+  ctx.beginPath();
+  data.forEach((v,i)=>{ const x=(i/(data.length-1))*w, y=h-3-(v/peak)*(h-7); i===0?ctx.moveTo(x,y):ctx.lineTo(x,y); });
+  ctx.strokeStyle='#ccff00'; ctx.lineWidth=1.75; ctx.stroke();
+  ctx.lineTo(w,h); ctx.lineTo(0,h); ctx.closePath(); ctx.fillStyle=grad; ctx.fill();
+}
+
+async function fetchEvents(){
+  try {
+    state.events = (await (await fetch('/api/events')).json()) || [];
+    document.getElementById('cntStream').textContent = state.events.length;
+    renderStreamList();
+    if (state.selectedId) {
+      const f = state.events.find(e=>e.id===state.selectedId);
+      if (f) renderDetail(f);
+    } else if (state.events.length > 0) { state.selectedId = state.events[0].id; renderDetail(state.events[0]); }
+  } catch(_){}
+}
+
+function renderStreamList(){
+  const q = (document.getElementById('searchInput').value||'').toLowerCase();
+  const list = state.events.filter(ev => {
+    if (state.streamFilter==='verified' && !ev.verified) return false;
+    if (state.streamFilter==='rejected' && ev.verified) return false;
+    if (state.streamFilter==='filtered' && !ev.filtered) return false;
+    if (state.streamFilter==='dlq' && ev.delivery_state!=='DLQ') return false;
+    if (q && !`${ev.id} ${ev.path} ${ev.slug||''} ${ev.payload||''}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const el = document.getElementById('eventList');
+  if (!list.length) { el.innerHTML = `<div style="padding:26px;text-align:center;color:var(--muted)">No matching webhooks captured yet.</div>`; return; }
+  el.innerHTML = list.map(ev => {
+    let badge = `<span class="pill ok">OK</span>`;
+    if (!ev.verified) badge=`<span class="pill err">401</span>`;
+    else if (ev.filtered) badge=`<span class="pill sky">FILTERED</span>`;
+    else if (ev.delivery_state==='DLQ') badge=`<span class="pill err">DLQ</span>`;
+    else if (ev.delivery_state==='PENDING') badge=`<span class="pill warn">PENDING</span>`;
+    return `<div class="event-row${ev.id===state.selectedId?' selected':''}" onclick="selectEvent('${esc(ev.id)}')">
+      <div class="event-row-top"><span class="method">${esc(ev.method)}</span><span class="path">${esc(ev.path)}</span>${badge}</div>
+      <div class="event-row-meta"><span>${esc(ev.id.slice(0,10))} · ${ev.payload_bytes||0}B</span><span>${ev.received_at?new Date(ev.received_at).toLocaleTimeString():''}</span></div>
+    </div>`;
+  }).join('');
+}
+
+function selectEvent(id){ state.selectedId=id; renderStreamList(); const ev=state.events.find(e=>e.id===id); if(ev) renderDetail(ev); }
+function prettyJSON(r){ try { return JSON.stringify(JSON.parse(r),null,2); } catch(_){ return r||''; } }
+
+function renderDetail(ev){
+  const attemptsHTML = (ev.attempts&&ev.attempts.length) ? ev.attempts.map(a =>
+    `<div class="attempt-row"><div><span class="pill ${a.status==='SUCCESS'?'ok':'err'}">${esc(a.status)} ${a.status_code||''}</span><span style="margin-left:8px">${esc(a.target_url)}</span></div><div style="color:var(--muted)">${a.latency_ms||0}ms ${a.error?'· '+esc(a.error):''}</div></div>`
+  ).join('') : `<div style="color:var(--muted);font-size:12px">No outbound attempts recorded.</div>`;
+  const hdrRows = Object.entries(ev.headers||{}).map(([k,v])=>`<tr><td style="font-family:var(--mono);color:var(--lime);width:220px">${esc(k)}</td><td style="font-family:var(--mono);word-break:break-all">${esc((v||[]).join(', '))}</td></tr>`).join('');
+  document.getElementById('eventDetail').innerHTML = `
+    <div class="card">
+      <div class="card-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="method">${esc(ev.method)}</span><span style="font-family:var(--mono);font-size:14px;font-weight:700">${esc(ev.path)}</span>
+          <span class="pill ${ev.verified?'ok':'err'}">${esc(ev.verify_reason||'verified')}</span>
+          ${ev.delivery_state?`<span class="pill ${ev.delivery_state==='DLQ'?'err':ev.delivery_state==='FILTERED'?'sky':'ok'}">${esc(ev.delivery_state)}</span>`:''}
+        </div>
+        <div style="display:flex;gap:8px"><button class="btn" onclick="copyCurl('${esc(ev.id)}')">Copy cURL</button><button class="btn primary" onclick="replayEv('${esc(ev.id)}',false)">Replay</button></div>
+      </div>
+      <div class="detail-grid">
+        <div class="kv"><div class="kv-k">Event ID</div><div class="kv-v">${esc(ev.id)}</div></div>
+        <div class="kv"><div class="kv-k">Slug</div><div class="kv-v">${esc(ev.slug||'(root)')}</div></div>
+        <div class="kv"><div class="kv-k">Size</div><div class="kv-v">${ev.payload_bytes||0} B</div></div>
+        <div class="kv"><div class="kv-k">Verification</div><div class="kv-v">${esc(ev.verify_details||'')}</div></div>
+      </div>
+    </div>
+    <div class="card"><span class="card-title">Delivery Attempts (${(ev.attempts||[]).length})</span>${attemptsHTML}</div>
+    <div class="card">
+      <div class="card-head"><span class="card-title">Payload &amp; Edit-and-Replay</span><div style="display:flex;gap:8px"><input class="input" id="replayTarget" style="width:230px" placeholder="Optional override URL"><button class="btn primary" onclick="replayEv('${esc(ev.id)}',true)">Edit &amp; Replay</button></div></div>
+      <textarea id="payloadEditor" class="editor">${esc(prettyJSON(ev.payload))}</textarea>
+    </div>
+    <div class="card" style="padding:0;overflow:hidden"><div style="padding:11px 14px;border-bottom:1px solid var(--border)"><span class="card-title">Headers</span></div><table><tbody>${hdrRows}</tbody></table></div>`;
+}
+
+async function replayEv(id, edited){
+  const body = {};
+  if (edited) {
+    const ed=document.getElementById('payloadEditor'), tg=document.getElementById('replayTarget');
+    if (ed) body.payload = ed.value;
+    if (tg && tg.value.trim()) body.target_url = tg.value.trim();
+  }
+  const r = await fetch(`/api/events/${encodeURIComponent(id)}/replay`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+  toast(r.ok ? 'Replay executed!' : 'Replay failed');
+  fetchEvents(); fetchDLQ(); fetchStats();
+}
+
+function copyCurl(id){
+  const ev = state.events.find(e=>e.id===id); if(!ev) return;
+  let cmd = `curl -X ${ev.method} "http://localhost:${state.config.ingress_port||8080}${ev.path}"`;
+  Object.entries(ev.headers||{}).forEach(([k,vals])=>{ if(['host','content-length'].includes(k.toLowerCase())) return; (vals||[]).forEach(v=>cmd+=` \\\n  -H "${k}: ${v.replace(/"/g,'\\"')}"`); });
+  if (ev.payload) cmd += ` \\\n  --data-raw '${ev.payload.replace(/'/g,"'\\''")}'`;
+  navigator.clipboard.writeText(cmd).then(()=>toast('Copied cURL to clipboard'));
+}
+
+async function clearStream(){ await fetch('/api/events',{method:'DELETE'}); state.selectedId=null; fetchEvents(); toast('Cleared stream'); }
+
+async function fetchDLQ(){
+  try {
+    state.dlq = (await (await fetch('/api/dlq')).json()) || [];
+    const el = document.getElementById('dlqContainer');
+    document.getElementById('btnReplayAllDLQ').disabled = !state.dlq.length;
+    if (!state.dlq.length) { el.innerHTML = `<div class="empty-state" style="margin:24px auto"><h3>DLQ is empty</h3><p>Zero dead-lettered webhooks.</p></div>`; return; }
+    el.innerHTML = state.dlq.map(item => {
+      const ev=item.event||{}, d=item.diagnosis||{};
+      return `<div class="dlq-card"><div class="card-head"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="pill err">${esc(d.category||'dlq')}</span><span class="num" style="font-weight:700">${esc(ev.path||'')}</span><span class="pill ${d.safe_to_replay_now?'ok':'warn'}">${d.safe_to_replay_now?'SAFE TO REPLAY':'FIX CONFIG FIRST'}</span></div><button class="btn primary" onclick="replayDLQ('${esc(ev.id)}')">Safe Replay</button></div><div class="diag-box"><div style="font-weight:700;color:var(--amber)">SRE Diagnosis (${d.confidence||85}%): ${esc(d.summary||'')}</div><div style="color:var(--muted)">Cause: ${esc(d.likely_cause||'')}</div><ul>${(d.remediation||[]).map(s=>`<li>${esc(s)}</li>`).join('')}</ul></div></div>`;
+    }).join('');
+  } catch(_){}
+}
+async function replayDLQ(id){ await fetch(`/api/dlq/${encodeURIComponent(id)}/replay`,{method:'POST'}); toast('Replayed DLQ event'); fetchDLQ(); fetchEvents(); fetchStats(); }
+async function replayAllDLQ(){ const d = await (await fetch('/api/dlq/replay-all',{method:'POST'})).json(); toast(`Bulk replay: ${d.succeeded}/${d.total} delivered`); fetchDLQ(); fetchEvents(); fetchStats(); }
+
+async function fetchRoutes(){
+  try {
+    const data = await (await fetch('/api/routes')).json();
+    const routes = data.routes || [];
+    document.getElementById('cntRoutes').textContent = routes.length;
+    const tb = document.getElementById('routesTbody');
+    if (!routes.length) {
+      tb.innerHTML = `<tr><td class="num">/i/* (default)</td><td><span class="pill sky">${esc(data.default_provider||'generic')}</span></td><td class="num">${esc((data.default_targets||[]).join(', ')||'(inspect-only)')}</td><td style="color:var(--muted)">Default policy</td><td><span class="pill ok">CLOSED</span></td></tr>`;
+      return;
+    }
+    tb.innerHTML = routes.map(rt => {
+      const cb = rt.circuit || { state:'CLOSED' };
+      const cls = cb.state==='OPEN'?'err':cb.state==='HALF_OPEN'?'warn':'ok';
+      return `<tr><td class="num" style="font-weight:700;color:var(--lime)">/i/${esc(rt.slug)}</td><td><span class="pill sky">${esc(rt.provider)}</span> ${rt.has_secret?'<span class="pill ok">VERIFIED</span>':'<span class="pill warn">OPEN</span>'}</td><td class="num" style="font-size:11px">${esc((rt.targets||[]).join(', ')||'(none)')}</td><td class="num" style="font-size:11px;color:var(--muted)">dedupe=${rt.dedupe_window_sec||0}s · rate=${rt.rate_limit_per_sec||'∞'}/s ${rt.has_transform?'· <span class="pill sky">TRANSFORM</span>':''}</td><td><span class="pill ${cls}">${esc(cb.state)}</span> <span class="num" style="font-size:11px;color:var(--muted)">fails=${cb.consecutive_failures||0}</span></td></tr>`;
+    }).join('');
+  } catch(_){}
+}
+async function hotReloadConfig(){ const r=await fetch('/api/reload',{method:'POST'}); const d=await r.json(); toast(r.ok?`Hot-reloaded ${d.endpoints_loaded} endpoints`:`Reload failed: ${d.error}`); fetchRoutes(); fetchConfig(); }
+
+function loadSimPreset(kind){
+  const rules = { match_mode:"all", event_types:["payment_intent.*"], conditions:[{path:"data.object.amount",op:"gte",value:10000},{path:"data.object.currency",op:"in",value:["usd","eur"]}] };
+  const transform = { redact_fields:["data.object.customer_email"], rename_fields:{"data.object.amount":"amount_cents"}, set_fields:{"gateway":"hookguard-rust","route":"${slug}"} };
+  const payload = kind==='filtered'
+    ? { id:"evt_small", type:"payment_intent.succeeded", data:{object:{amount:500,currency:"usd",customer_email:"test@example.com"}} }
+    : { id:"evt_vip", type:"payment_intent.succeeded", data:{object:{amount:49900,currency:"usd",customer_email:"vip@acme.io"}} };
+  document.getElementById('simRules').value = JSON.stringify(rules,null,2);
+  document.getElementById('simTransform').value = JSON.stringify(transform,null,2);
+  document.getElementById('simPayload').value = JSON.stringify(payload,null,2);
+  runSimulator();
+}
+
+async function runSimulator(){
+  try {
+    const rules = JSON.parse(document.getElementById('simRules').value);
+    const transform = JSON.parse(document.getElementById('simTransform').value || '{}');
+    const payload = JSON.parse(document.getElementById('simPayload').value);
+    const res = await (await fetch('/api/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rules,transform,payload})})).json();
+    document.getElementById('simResultCard').style.display='';
+    document.getElementById('simLatency').textContent=`${res.duration_ns||0} ns`;
+    document.getElementById('simVerdict').innerHTML = res.matched ? `<span class="pill ok">DELIVER — matched filter rules</span>` : `<span class="pill sky">FILTERED — dropped at edge</span>`;
+    document.getElementById('simReason').textContent = res.reason ? `Reason: ${res.reason}` : 'All conditions satisfied.';
+    const trEl = document.getElementById('simTransformed');
+    if (res.transformed_payload) { trEl.style.display=''; trEl.textContent = JSON.stringify(res.transformed_payload,null,2); } else { trEl.style.display='none'; }
+  } catch(e){ toast('Invalid JSON: '+e.message); }
+}
+
+loadSimPreset('stripe');
+fetchConfig(); fetchStats(); fetchEvents(); fetchRoutes();
+setInterval(()=>{ fetchStats(); fetchEvents(); }, 1000);
+</script>
+</body>
+</html>

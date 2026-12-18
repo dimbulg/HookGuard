@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hookguard-core",
+    "crates/hookguard-edge",
+    "crates/hookguard-cli",
+]
+
+[workspace.package]
+version = "0.6.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/dimbulg/HookGuard"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

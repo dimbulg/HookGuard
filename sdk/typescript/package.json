@@ -1,6 +1,6 @@
 {
   "name": "@hugart/hookguard-client",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Typed TypeScript API client and Standard Webhooks verifier for HookGuard",
   "type": "module",
   "main": "dist/index.js",

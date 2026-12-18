@@ -1,0 +1,26 @@
+[package]
+name = "hookguard-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HookGuard Zero-GC Rust CLI: single-binary webhook gateway (serve), local tunnel inspector (dev --public), pipelined & SIGKILL chaos benchmark (bench)"
+
+[[bin]]
+name = "hookguard"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+ctrlc = "3.4"
+getrandom = "0.2"
+hex = "0.4"
+hookguard-core = { path = "../hookguard-core" }
+hookguard-edge = { path = "../hookguard-edge" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

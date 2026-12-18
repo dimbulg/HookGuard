@@ -1,37 +1,42 @@
 # HookGuard CLI (`hookguard`)
 
-Zero-dependency **6.8 MB** Go single binary containing:
-- **`hookguard serve`** — zero-infra standalone production webhook gateway powered by the zero-alloc `fastedge` HTTP/1.1 engine (**2.85M req/s** verified edge / **463K req/s** strict `fsync` WAL), optional **AES-256-GCM** encrypted hardware-CRC32C WAL with automatic **`SIGKILL` (`kill -9`)** pending-event redelivery, 11-operator zero-alloc JSON dot-path filtering, 12 ns SSRF guard + DNS-rebinding dialer, per-route rate limiters & circuit breakers, Slack/Discord/PagerDuty ops alerts, **`SIGHUP` zero-downtime hot reload**, Prometheus `/metrics`, and an embedded Obsidian Control Plane UI (`:4040`).
-- **`hookguard bench`** — built-in HTTP/1.1 + cryptographic + strict `fsync` WAL benchmark with automatic `valid=202 / tampered=401` crypto sanity verification, `--pipeline` tuning, live `--url` load testing, and **`--chaos`** live `SIGKILL` (`kill -9`) zero-loss proof.
-- **`hookguard dev`** — local multi-route webhook gateway + `:4040` Obsidian live inspector UI with search, Copy-as-cURL, **Edit & Replay**, DLQ SRE diagnostics, and Filter Simulator.
+Zero-GC **2.6 MB** Rust flagship single binary (with Go companion source in `cli/`) containing:
+- **`hookguard serve`** — zero-infra standalone production webhook gateway powered by the thread-per-core `mio` + SIMD `memchr` HTTP/1.1 engine (**3.70M req/s** verified edge / **1.36M req/s** AES-256-GCM `fsync` WAL / **599K req/s** `F_FULLFSYNC`), non-blocking **AES-256-GCM** encrypted hardware-CRC32C WAL with automatic **`SIGKILL` (`kill -9`)** pending-event redelivery (**55ms** recovery), 11-operator zero-alloc JSON dot-path filtering, **declarative edge payload transforms** (`redact_fields`, `drop_fields`, `pick_fields`, `rename_fields`, `set_fields`), sub-10ns SSRF guard + DNS-rebinding protection, per-route rate limiters & circuit breakers, Slack/Discord/PagerDuty ops alerts, **`SIGHUP` zero-downtime hot reload**, Prometheus `/metrics`, and an embedded Obsidian Control Plane UI (`:4040`).
+- **`hookguard dev --public`** — local multi-route webhook gateway + `:4040` Obsidian live inspector UI + **1-command zero-account public HTTPS tunnel** (Cloudflare Quick Tunnel / SSH fallback) so real Stripe/GitHub/Shopify webhooks hit `localhost` in 5 seconds.
+- **`hookguard bench`** — built-in HTTP/1.1 + hardware `ring` crypto + strict `fsync` / `F_FULLFSYNC` / `async` WAL benchmark with automatic `valid=202 / tampered=401` crypto sanity verification, `--pipeline` tuning, live `--url` load testing, and **`--chaos`** live `SIGKILL` (`kill -9`) zero-loss proof.
 - **`hookguard trigger` / `verify`** — 12-provider cryptographic signing and offline verification (including Discord Ed25519).
 - **`hookguard export` / `apply`** & control-plane commands — declarative GitOps config-as-code (`${ENV_VAR}` expansion) and DLQ triage/replay.
 
 ## Install
 
 ```bash
-# Universal macOS/Linux installer (verifies SHA-256 checksums automatically — zero Go required)
+# Universal macOS/Linux installer (verifies SHA-256 checksums automatically — 2.6 MB Zero-GC Rust binary)
 curl -fsSL https://raw.githubusercontent.com/dimbulg/HookGuard/main/scripts/install.sh | sh
 
-# Or install via Go 1.24+
-go install github.com/dimbulg/HookGuard/cli/cmd/hookguard@latest
+# Or run the minimal multi-arch Rust container (~10 MB, zero Postgres/Redis)
+docker run --rm -p 8080:8080 -p 4040:4040 ghcr.io/dimbulg/hookguard-standalone:latest \
+  serve --data /tmp/hg-wal --provider stripe --secret dev_stripe_secret
 
-# Or build locally in this repository (~6.8 MB stripped static binary)
-cd cli && go build -ldflags="-s -w" -o /usr/local/bin/hookguard ./cmd/hookguard
+# Or build the Zero-GC Rust CLI from source
+cd rust && cargo build --release --bin hookguard
+
+# Or install the pure-Go companion CLI via Go 1.24+
+go install github.com/dimbulg/HookGuard/cli/cmd/hookguard@latest
 ```
 
-Prebuilt macOS, Linux, and Windows binaries (`amd64` + `arm64`) are attached to every [GitHub Release](https://github.com/dimbulg/HookGuard/releases).
+Prebuilt Zero-GC Rust binaries for macOS, Linux, and Windows (`amd64` + `arm64`) are attached to every [GitHub Release](https://github.com/dimbulg/HookGuard/releases).
 
 ## Benchmark & `SIGKILL` Chaos Proof (`bench`)
 
 ```bash
-# Run all 4 self-contained scenarios (Keep-Alive P=1, Pipelined P=64, Strict fsync WAL, AES-256-GCM fsync WAL)
+# Run all 4 default scenarios (Keep-Alive P=1, Pipelined P=64, Strict fsync WAL, AES-256-GCM fsync WAL)
 hookguard bench
 
 # Prove zero-loss durability across a real mid-flight SIGKILL (kill -9) crash
 hookguard bench --chaos
 
-# Benchmark async page-cache WAL mode
+# Benchmark Apple F_FULLFSYNC / sync_all or async page-cache WAL mode
+hookguard bench --mode wal-fullfsync --duration 2s
 hookguard bench --mode wal-async --duration 3s
 
 # Load-test any live HookGuard ingress or third-party webhook endpoint with real signatures
@@ -47,7 +52,7 @@ hookguard bench \
 
 ## Single-Binary Production Mode (`serve`) — Zero Postgres / Zero Redis
 
-Run a crash-safe production webhook gateway from a single binary (~15 MB RAM):
+Run a crash-safe production webhook gateway from a single 2.6 MB binary (~10 MB RAM):
 
 ```bash
 # Full production gateway from GitOps JSON manifest with AES-256-GCM encrypted WAL & ops alerts
@@ -80,29 +85,47 @@ hookguard serve \
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--config` | `""` | GitOps JSON manifest (`hookguard export` schema, expands `${ENV_VAR}`, supports `SIGHUP` & `POST /api/reload`) |
+| `--config` | `""` | GitOps JSON manifest (`hookguard export` schema, supports `filter_rules`, `transform_rules`, `${ENV_VAR}`, `SIGHUP` & `POST /api/reload`) |
 | `--data` | `./hookguard-wal` | Directory for hardware-CRC32C WAL segments & crash-recovery state machine |
-| `--sync` | `group-commit` | Durability mode: `group-commit` (`fsync` before `202`), `async`, or `none` |
+| `--sync` | `group-commit` | Durability mode: `group-commit` (POSIX `fsync`/`fdatasync` before `202`), `full-fsync` (`sync_all` / macOS `F_FULLFSYNC`), `async`, or `none` |
 | `--encryption-key` | `$HOOKGUARD_ENCRYPTION_KEY` | Optional 32-byte (64-char hex or base64) AES-256-GCM key for at-rest WAL encryption |
-| `--shards` | `0` (auto) | WAL lanes (`0` = 1 unified fsync coalescer for `group-commit`, multi-lane for `async`) |
-| `--fast-edge` | `true` | Zero-allocation HTTP/1.1 pipelined ingress engine (`false` falls back to stdlib `net/http`) |
+| `--shards` | `0` (auto) | WAL lanes (`0` = 1 unified fsync coalescer for strict sync, multi-lane for `async`) |
 | `--allow-localhost` | `false` | Permits forwarding to localhost/RFC1918 targets (strict SSRF + DNS-rebinding guard is ON by default) |
 | `--alert-webhook` | `$HOOKGUARD_ALERT_WEBHOOK` | SSRF-safe Slack, Discord, PagerDuty, or generic ops alert webhook URL |
 | `--no-ui` / `--quiet` | `false` | Headless sidecar mode (disables `:4040` UI / per-request access logs) |
+
+### Declarative Edge Payload Transforms (`transform_rules`)
+
+Configure `transform_rules` inside any endpoint in `hookguard.endpoints.json` to sanitize PII and reshape JSON before outbound delivery & Standard Webhooks re-signing:
+
+```json
+{
+  "slug": "stripe-prod",
+  "provider": "stripe",
+  "target_url": "https://api.yourapp.com/webhooks/billing",
+  "transform_rules": {
+    "redact_fields": ["data.object.customer.email", "data.object.customer.ssn"],
+    "drop_fields": ["data.object.debug_trace"],
+    "rename_fields": { "data.object.amount": "amount_cents" },
+    "set_fields": { "_route": "${slug}", "_provider": "${provider}", "_event_id": "${event_id}" }
+  }
+}
+```
 
 ## Embedded Obsidian Control Plane (`http://localhost:4040`)
 
 Every `hookguard serve` and `hookguard dev` instance embeds a zero-CDN real-time control plane (`:4040`) with:
 - **Live Telemetry & HTML5 Canvas Sparkline:** Real-time RPS, accepted/delivered/filtered/DLQ counters, WAL fsyncs & average batch size.
 - **Live Stream:** Search, status filters, Copy-as-cURL, and inline **Edit & Replay** with target URL override.
-- **DLQ Inbox:** Deterministic **zero-key SRE root-cause diagnostics** (classifying `5xx`, `401/403`, `404`, `422`, `429`, timeouts, TLS, SSRF blocks, and open circuits) plus 1-click **Safe Replay** and **Replay All DLQ**.
-- **Routes & Health:** Per-slug providers, rate limits, filter counts, live circuit breaker states (`CLOSED` / `OPEN` / `HALF_OPEN`), and 1-click **Hot Reload Manifest**.
-- **Filter Simulator:** Test 11-operator JSON dot-path filter rules live against the compiled byte-level engine with nanosecond latency reporting.
+- **DLQ Inbox:** Deterministic **zero-key SRE root-cause diagnostics** plus 1-click **Safe Replay** and **Replay All DLQ**.
+- **Routes & Health:** Per-slug providers, rate limits, filter & transform rules, live circuit breaker states (`CLOSED` / `OPEN` / `HALF_OPEN`), and 1-click **Hot Reload Manifest**.
+- **Filter & Transform Simulator:** Test 11-operator JSON dot-path filters AND declarative edge payload transforms live against the compiled Rust engine.
 
-## 5-Second Local Dev Mode (`dev`)
+## 5-Second Local Dev Mode + Instant Public HTTPS Tunnel (`dev`)
 
 ```bash
 hookguard dev \
+  --public \
   --port 8080 \
   --ui-port 4040 \
   --route stripe=http://localhost:4001/billing \

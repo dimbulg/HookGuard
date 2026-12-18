@@ -1,4 +1,5 @@
-# Compiled Go binaries
+# Compiled Go & Rust binaries
+rust/target/
 ingress/ingress_bin
 ingress/ingress
 forwarder/forwarder_bin

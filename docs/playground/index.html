@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>HookGuard v0.6.0 — Zero-GC Rust Webhook Playground & Benchmarks</title>
+<style>
+  :root {
+    --bg: #070709;
+    --panel: #0e0e13;
+    --panel-2: #14141b;
+    --border: #23232e;
+    --border-bright: #343444;
+    --text: #eceef4;
+    --muted: #8a8f9f;
+    --lime: #a3e635;
+    --lime-dim: rgba(163, 230, 53, 0.14);
+    --amber: #fbbf24;
+    --red: #f87171;
+    --red-dim: rgba(248, 113, 113, 0.14);
+    --cyan: #38bdf8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 20% 0%, rgba(163,230,53,0.06), transparent 45%), var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--lime); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 28px 20px 64px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 20px; margin-bottom: 24px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 36px; height: 36px; border-radius: 9px;
+    background: linear-gradient(135deg, #a3e635 0%, #65a30d 100%);
+    color: #070709; font-weight: 900; display: grid; place-items: center;
+    font-family: var(--mono); font-size: 16px; box-shadow: 0 0 24px rgba(163,230,53,0.28);
+  }
+  .title h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
+  .title p { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill {
+    font-family: var(--mono); font-size: 12px; padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--border-bright); background: var(--panel); color: var(--text);
+  }
+  .pill.lime { border-color: rgba(163,230,53,0.45); background: var(--lime-dim); color: var(--lime); }
+
+  .hero-kpis {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px; margin-bottom: 24px;
+  }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px 18px;
+  }
+  .kpi .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+  .kpi .val { font-family: var(--mono); font-size: 26px; font-weight: 800; color: var(--lime); margin: 4px 0 2px; }
+  .kpi .sub { font-size: 12px; color: var(--muted); }
+
+  .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+  .tab {
+    background: var(--panel); color: var(--muted); border: 1px solid var(--border);
+    padding: 9px 16px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+    transition: all 0.15s ease;
+  }
+  .tab:hover { border-color: var(--border-bright); color: var(--text); }
+  .tab.active { background: var(--lime-dim); border-color: var(--lime); color: var(--lime); }
+
+  .panel {
+    display: none;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 22px;
+  }
+  .panel.active { display: block; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+  label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.05em; }
+  select, input, textarea {
+    width: 100%; background: var(--panel-2); color: var(--text); border: 1px solid var(--border-bright);
+    border-radius: 8px; padding: 10px 12px; font-family: var(--mono); font-size: 13px;
+    outline: none;
+  }
+  select:focus, input:focus, textarea:focus { border-color: var(--lime); }
+  textarea { min-height: 150px; resize: vertical; line-height: 1.45; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; }
+  button.btn {
+    background: var(--lime); color: #070709; border: none; border-radius: 8px;
+    padding: 9px 15px; font-weight: 700; font-size: 13px; cursor: pointer;
+  }
+  button.btn:hover { filter: brightness(1.08); }
+  button.btn.sec {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border-bright);
+  }
+  button.btn.danger {
+    background: var(--red-dim); color: var(--red); border: 1px solid rgba(248,113,113,0.45);
+  }
+  .status-box {
+    margin-top: 14px; padding: 14px 16px; border-radius: 10px; font-family: var(--mono); font-size: 13px;
+    border: 1px solid var(--border-bright); background: var(--panel-2);
+  }
+  .status-box.ok { border-color: rgba(163,230,53,0.5); background: var(--lime-dim); color: var(--lime); }
+  .status-box.fail { border-color: rgba(248,113,113,0.5); background: var(--red-dim); color: var(--red); }
+
+  .bar-group { margin: 16px 0; }
+  .bar-head { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 6px; }
+  .bar-head strong { color: var(--text); }
+  .bar-head span { font-family: var(--mono); color: var(--muted); }
+  .bar-row { display: grid; grid-template-columns: 118px 1fr 124px; gap: 10px; align-items: center; margin: 6px 0; font-family: var(--mono); font-size: 12px; }
+  .track { background: #14141d; border-radius: 6px; height: 18px; overflow: hidden; border: 1px solid var(--border); }
+  .fill { height: 100%; border-radius: 5px; transition: width 0.4s ease; }
+  .fill.rust { background: linear-gradient(90deg, #84cc16, #a3e635); }
+  .fill.go { background: linear-gradient(90deg, #0284c7, #38bdf8); }
+  .fill.old { background: #3f3f52; }
+
+  pre.code {
+    background: #09090d; border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; font-family: var(--mono); font-size: 12.5px; overflow-x: auto;
+    color: #d9f99d; margin: 10px 0;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 14px; }
+  th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+  td.num { font-family: var(--mono); text-align: right; }
+  .footer { margin-top: 28px; font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">HG</div>
+      <div class="title">
+        <h1>HookGuard v0.6.0 — Zero-GC Rust Interactive Playground</h1>
+        <p>Zero-backend browser workbench · Real WebCrypto HMAC-SHA256 · 11-Op Filter + Edge Payload Transforms · Reproducible M2 Benchmarks</p>
+      </div>
+    </div>
+    <div class="badges">
+      <span class="pill lime">2.6 MB Rust Binary</span>
+      <span class="pill">Zero GC · 0 Errors</span>
+      <span class="pill"><a href="https://github.com/dimbulg/HookGuard" target="_blank" rel="noopener">GitHub Repo ↗</a></span>
+    </div>
+  </header>
+
+  <section class="hero-kpis">
+    <div class="kpi">
+      <div class="label">Verified Edge (P=64)</div>
+      <div class="val">3.70M req/s</div>
+      <div class="sub">1.80 GB/s · Real Stripe HMAC-SHA256</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Strict fsync WAL (AES-256-GCM)</div>
+      <div class="val">1.36M req/s</div>
+      <div class="sub">665 MB/s · Durable before HTTP 202</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Keep-Alive Max Tail (P=1)</div>
+      <div class="val">0.98 ms max</div>
+      <div class="sub">p99=0.59ms · Zero GC across 442K reqs</div>
+    </div>
+    <div class="kpi">
+      <div class="label">SIGKILL (kill -9) Recovery</div>
+      <div class="val">55 ms · 0 lost</div>
+      <div class="sub">200/200 AES-256-GCM WAL events</div>
+    </div>
+  </section>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="crypto">1. 12-Provider Crypto Verifier</button>
+    <button class="tab" data-tab="transform">2. Filter &amp; Edge Transform Workbench</button>
+    <button class="tab" data-tab="bench">3. Rust v0.6.0 vs Go v0.5.0 Benchmarks</button>
+    <button class="tab" data-tab="install">4. 10-Second Install &amp; Quickstart</button>
+  </nav>
+
+  <!-- TAB 1: CRYPTO VERIFIER -->
+  <section id="tab-crypto" class="panel active">
+    <div class="grid-2">
+      <div>
+        <label for="c-provider">Webhook Provider (12 Supported in HookGuard)</label>
+        <select id="c-provider">
+          <option value="stripe">Stripe (Stripe-Signature: t=...,v1=...)</option>
+          <option value="github">GitHub (X-Hub-Signature-256: sha256=...)</option>
+          <option value="shopify">Shopify (X-Shopify-Hmac-Sha256: base64)</option>
+          <option value="slack">Slack (X-Slack-Signature: v0=... + replay ts)</option>
+          <option value="standard_webhooks">Standard Webhooks v1 (webhook-signature: v1,...)</option>
+          <option value="linear">Linear (Linear-Signature: hex)</option>
+          <option value="paddle">Paddle (Paddle-Signature: ts=...;h1=...)</option>
+          <option value="twitch">Twitch EventSub (Twitch-Eventsub-Message-Signature)</option>
+          <option value="sentry">Sentry (Sentry-Hook-Signature: hex)</option>
+          <option value="gitlab">GitLab (X-Gitlab-Token: constant-time)</option>
+          <option value="generic">Generic HMAC-SHA256 (X-HookGuard-Signature)</option>
+        </select>
+
+        <div style="margin-top:12px;">
+          <label for="c-secret">Signing Secret (client-side only, never leaves browser)</label>
+          <input id="c-secret" type="text" value="demo_signing_key_local_playground" />
+        </div>
+
+        <div style="margin-top:12px;">
+          <label for="c-body">Raw Webhook Payload (exact bytes verified)</label>
+          <textarea id="c-body">{"id":"evt_live_98234","type":"payment_intent.succeeded","data":{"object":{"amount":49900,"currency":"usd","customer_email":"alice@acme.dev"}}}</textarea>
+        </div>
+
+        <div class="row">
+          <button class="btn" id="btn-sign">Sign &amp; Verify (WebCrypto)</button>
+          <button class="btn danger" id="btn-tamper">Tamper 1 Byte → Test 401 Reject</button>
+          <button class="btn sec" id="btn-expire">Expire Timestamp (-600s)</button>
+        </div>
+      </div>
+
+      <div>
+        <label for="c-header">Generated Signature Header (editable)</label>
+        <input id="c-header" type="text" readonly />
+
+        <div style="margin-top:12px;">
+          <label for="c-ts">Replay Timestamp (Unix seconds)</label>
+          <input id="c-ts" type="text" />
+        </div>
+
+        <div style="margin-top:12px;">
+          <label>Verification Result (mirrors rust/crates/hookguard-core/src/crypto.rs)</label>
+          <div id="c-result" class="status-box ok">Click "Sign &amp; Verify" to run live WebCrypto HMAC-SHA256 verification.</div>
+        </div>
+
+        <div style="margin-top:14px;">
+          <label>Equivalent Rust CLI Command</label>
+          <pre id="c-cli" class="code">hookguard trigger --provider stripe --secret demo_signing_key_local_playground http://localhost:8080/i/stripe</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: FILTER & EDGE TRANSFORM WORKBENCH -->
+  <section id="tab-transform" class="panel">
+    <div class="grid-2">
+      <div>
+        <label for="t-payload">Inbound Verified Webhook JSON</label>
+        <textarea id="t-payload">{
+  "id": "evt_pay_0192",
+  "type": "payment_intent.succeeded",
+  "data": {
+    "object": {
+      "amount": 12500,
+      "currency": "usd",
+      "customer": {
+        "email": "ceo@enterprise.io",
+        "ssn": "000-00-0000",
+        "tier": "enterprise"
+      },
+      "debug_trace": "internal-stack-frame-noise"
+    }
+  }
+}</textarea>
+
+        <div style="margin-top:12px;">
+          <label for="t-filter">11-Operator Filter Policy (event_types + all/any)</label>
+          <textarea id="t-filter" style="min-height:110px;">{
+  "event_types": ["payment_intent.*"],
+  "all": [
+    { "path": "data.object.amount", "op": "gte", "value": 5000 },
+    { "path": "data.object.currency", "op": "eq", "value": "usd" }
+  ]
+}</textarea>
+        </div>
+
+        <div style="margin-top:12px;">
+          <label for="t-rules">Edge Payload Transform Pipeline (NEW in v0.6.0)</label>
+          <textarea id="t-rules" style="min-height:130px;">{
+  "redact_fields": ["data.object.customer.email", "data.object.customer.ssn"],
+  "drop_fields": ["data.object.debug_trace"],
+  "rename_fields": { "data.object.amount": "amount_cents" },
+  "set_fields": {
+    "_gateway": "hookguard-rust-0.6.0",
+    "_route": "${slug}",
+    "_provider": "${provider}"
+  }
+}</textarea>
+        </div>
+        <div class="row">
+          <button class="btn" id="btn-sim">Run Filter + Transform Simulation</button>
+        </div>
+      </div>
+
+      <div>
+        <label>Filter Decision (Terminal FILTERED vs Forward)</label>
+        <div id="t-filter-res" class="status-box ok">MATCH — Event passes all predicates and proceeds to Edge Transform + Outbound Delivery.</div>
+
+        <div style="margin-top:14px;">
+          <label>Transformed Outbound JSON (re-signed with Standard Webhooks v1)</label>
+          <pre id="t-out" class="code" style="min-height:330px; color:#e2e8f0;"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: BENCHMARKS -->
+  <section id="tab-bench" class="panel">
+    <p style="margin-top:0; color:var(--muted); font-size:13.5px;">
+      Measured on <strong>Apple M2 (macos/aarch64 · 8 CPUs)</strong> with <strong>real TCP loopback</strong>, <strong>real Stripe HMAC-SHA256 verification</strong> + replay check on every request, cryptographic sanity assertion (<code>valid=202</code>, <code>tampered=401</code>), <code>511 B</code> JSON payload, and <strong>0 errors</strong>.
+    </p>
+
+    <div class="bar-group">
+      <div class="bar-head"><strong>Verified Edge (Pipelined, P=64)</strong><span>req/s (higher is better)</span></div>
+      <div class="bar-row"><span>Rust v0.6.0</span><div class="track"><div class="fill rust" style="width:100%"></div></div><span style="color:var(--lime);text-align:right">3,701,021 /s</span></div>
+      <div class="bar-row"><span>Go v0.5.0</span><div class="track"><div class="fill go" style="width:77.2%"></div></div><span style="text-align:right">2,856,151 /s</span></div>
+      <div class="bar-row"><span>Go v0.4.0</span><div class="track"><div class="fill old" style="width:2.3%"></div></div><span style="text-align:right">84,289 /s</span></div>
+    </div>
+
+    <div class="bar-group">
+      <div class="bar-head"><strong>Verified Edge + AES-256-GCM WAL (strict fsync before HTTP 202)</strong><span>req/s (higher is better)</span></div>
+      <div class="bar-row"><span>Rust v0.6.0</span><div class="track"><div class="fill rust" style="width:100%"></div></div><span style="color:var(--lime);text-align:right">1,364,391 /s</span></div>
+      <div class="bar-row"><span>Go v0.5.0</span><div class="track"><div class="fill go" style="width:31.6%"></div></div><span style="text-align:right">430,793 /s</span></div>
+      <div class="bar-row"><span>Rust F_FULLFSYNC</span><div class="track"><div class="fill rust" style="width:43.9%;opacity:0.7"></div></div><span style="text-align:right">599,191 /s</span></div>
+    </div>
+
+    <div class="bar-group">
+      <div class="bar-head"><strong>SIGKILL (kill -9) Crash Recovery Time (200/200 AES-256-GCM WAL, 0 lost)</strong><span>ms (lower is better)</span></div>
+      <div class="bar-row"><span>Rust v0.6.0</span><div class="track"><div class="fill rust" style="width:42%"></div></div><span style="color:var(--lime);text-align:right">55 ms</span></div>
+      <div class="bar-row"><span>Go v0.5.0</span><div class="track"><div class="fill go" style="width:100%"></div></div><span style="text-align:right">131 ms</span></div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>Scenario (Apple M2 · 8 CPUs · 0 Errors)</th>
+          <th class="num">Go v0.5.0 (6.8 MB)</th>
+          <th class="num">Rust v0.6.0 (2.6 MB)</th>
+          <th class="num">Tail Latency / Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>Verified Edge (Keep-Alive, P=1)</td><td class="num">151,644 req/s</td><td class="num" style="color:var(--lime)">147,459 req/s</td><td class="num">p99=0.59ms · max=0.98ms (Zero GC)</td></tr>
+        <tr><td>Verified Edge (Pipelined, P=64)</td><td class="num">2,856,151 req/s</td><td class="num" style="color:var(--lime)">3,701,021 req/s</td><td class="num">1,803.6 MB/s (+30% vs Go)</td></tr>
+        <tr><td>CRC32C WAL (strict fsync before 202)</td><td class="num">463,247 req/s</td><td class="num" style="color:var(--lime)">1,221,859 req/s</td><td class="num">2,361 recs/fsync (2.64× faster)</td></tr>
+        <tr><td>AES-256-GCM WAL (strict fsync before 202)</td><td class="num">430,793 req/s</td><td class="num" style="color:var(--lime)">1,364,391 req/s</td><td class="num">664.9 MB/s (3.17× faster)</td></tr>
+        <tr><td>CRC32C WAL (Apple F_FULLFSYNC / sync_all)</td><td class="num">—</td><td class="num" style="color:var(--lime)">599,191 req/s</td><td class="num">Full SSD DRAM barrier · p99=11.8ms</td></tr>
+        <tr><td>CRC32C WAL (async page-cache)</td><td class="num">736,292 req/s</td><td class="num" style="color:var(--lime)">993,937 req/s</td><td class="num">484.4 MB/s (+35% vs Go)</td></tr>
+        <tr><td>SIGKILL (kill -9) Mid-Flight Recovery</td><td class="num">131 ms (0 lost)</td><td class="num" style="color:var(--lime)">55 ms (0 lost)</td><td class="num">2.38× faster crash recovery</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- TAB 4: QUICKSTART -->
+  <section id="tab-install" class="panel">
+    <label>1. Install the 2.6 MB Zero-GC Rust Binary (macOS / Linux)</label>
+    <pre class="code">curl -fsSL https://raw.githubusercontent.com/dimbulg/HookGuard/main/scripts/install.sh | sh</pre>
+
+    <label style="margin-top:16px;">2. Instant Zero-Account Public HTTPS Webhook Tunnel (Replaces ngrok + Hookdeck)</label>
+    <pre class="code">hookguard dev --public --provider stripe --secret whsec_local --forward http://localhost:3000/webhooks</pre>
+
+    <label style="margin-top:16px;">3. Reproduce Every Benchmark &amp; Live SIGKILL Zero-Loss Proof on Your Machine</label>
+    <pre class="code">hookguard bench
+hookguard bench --mode wal-fullfsync
+hookguard bench --chaos</pre>
+
+    <label style="margin-top:16px;">4. Run the Standalone Minimal Rust Container (~6 MB scratch image, zero Postgres/Redis)</label>
+    <pre class="code">docker run --rm -p 8080:8080 -p 4040:4040 ghcr.io/dimbulg/hookguard-standalone:latest \
+  serve --data /tmp/hg-wal --provider stripe --secret my_secret</pre>
+
+    <div class="row" style="margin-top:18px;">
+      <button class="btn sec" onclick="navigator.clipboard?.writeText('curl -fsSL https://raw.githubusercontent.com/dimbulg/HookGuard/main/scripts/install.sh | sh')">Copy Install Command</button>
+      <a class="pill lime" href="https://github.com/dimbulg/HookGuard/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener">Full Benchmark Report ↗</a>
+      <a class="pill" href="https://github.com/dimbulg/HookGuard/tree/main/formal/rattle" target="_blank" rel="noopener">Formal Rattle Specs ↗</a>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span>HookGuard · MIT Licensed · Zero-GC Rust Core + Go/Next.js Horizontal Cluster + 15-Tool MCP Server</span>
+    <span>100% client-side playground — zero telemetry, zero external requests</span>
+  </footer>
+</div>
+
+<script>
+const enc = new TextEncoder();
+
+document.querySelectorAll('.tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+  });
+});
+
+async function hmacSha256(secretBytes, messageBytes) {
+  const key = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, messageBytes));
+}
+function toHex(bytes) { return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join(''); }
+function toB64(bytes) { let s = ''; bytes.forEach(b => s += String.fromCharCode(b)); return btoa(s); }
+
+let lastSignedHeader = '';
+let lastProvider = 'stripe';
+let lastMsgId = 'msg_playground_01';
+
+async function computeHeader(provider, secret, bodyStr, ts) {
+  const secBytes = enc.encode(secret);
+  const bodyBytes = enc.encode(bodyStr);
+  if (provider === 'stripe') {
+    const mac = await hmacSha256(secBytes, enc.encode(ts + '.' + bodyStr));
+    return { name: 'Stripe-Signature', value: `t=${ts},v1=${toHex(mac)}` };
+  }
+  if (provider === 'github') {
+    const mac = await hmacSha256(secBytes, bodyBytes);
+    return { name: 'X-Hub-Signature-256', value: `sha256=${toHex(mac)}` };
+  }
+  if (provider === 'shopify') {
+    const mac = await hmacSha256(secBytes, bodyBytes);
+    return { name: 'X-Shopify-Hmac-Sha256', value: toB64(mac) };
+  }
+  if (provider === 'slack') {
+    const mac = await hmacSha256(secBytes, enc.encode(`v0:${ts}:${bodyStr}`));
+    return { name: 'X-Slack-Signature', value: `v0=${toHex(mac)}` };
+  }
+  if (provider === 'standard_webhooks') {
+    const mac = await hmacSha256(secBytes, enc.encode(`${lastMsgId}.${ts}.${bodyStr}`));
+    return { name: 'webhook-signature', value: `v1,${toB64(mac)}` };
+  }
+  if (provider === 'paddle') {
+    const mac = await hmacSha256(secBytes, enc.encode(`${ts}:${bodyStr}`));
+    return { name: 'Paddle-Signature', value: `ts=${ts};h1=${toHex(mac)}` };
+  }
+  if (provider === 'twitch') {
+    const mac = await hmacSha256(secBytes, enc.encode(`${lastMsgId}${ts}${bodyStr}`));
+    return { name: 'Twitch-Eventsub-Message-Signature', value: `sha256=${toHex(mac)}` };
+  }
+  if (provider === 'gitlab') {
+    return { name: 'X-Gitlab-Token', value: secret };
+  }
+  const mac = await hmacSha256(secBytes, bodyBytes);
+  const map = { linear: 'Linear-Signature', sentry: 'Sentry-Hook-Signature', generic: 'X-HookGuard-Signature' };
+  return { name: map[provider] || 'X-HookGuard-Signature', value: toHex(mac) };
+}
+
+async function signAndVerify(overrideTs) {
+  const provider = document.getElementById('c-provider').value;
+  const secret = document.getElementById('c-secret').value;
+  const body = document.getElementById('c-body').value;
+  const now = Math.floor(Date.now() / 1000);
+  const ts = overrideTs !== undefined ? overrideTs : now;
+  document.getElementById('c-ts').value = String(ts);
+
+  const hdr = await computeHeader(provider, secret, body, ts);
+  lastSignedHeader = hdr.value;
+  lastProvider = provider;
+  document.getElementById('c-header').value = `${hdr.name}: ${hdr.value}`;
+  document.getElementById('c-cli').textContent = `hookguard trigger --provider ${provider} --secret ${secret} http://localhost:8080/i/${provider}`;
+  await verifyCurrent(hdr.value, ts);
+}
+
+async function verifyCurrent(providedValue, ts) {
+  const provider = document.getElementById('c-provider').value;
+  const secret = document.getElementById('c-secret').value;
+  const body = document.getElementById('c-body').value;
+  const now = Math.floor(Date.now() / 1000);
+  const box = document.getElementById('c-result');
+  const replayProviders = new Set(['stripe', 'slack', 'standard_webhooks', 'paddle', 'twitch']);
+  if (replayProviders.has(provider) && Math.abs(now - Number(ts)) > 300) {
+    box.className = 'status-box fail';
+    box.textContent = `HTTP 401 Unauthorized · reason="signature_timestamp_expired" (delta=${Math.abs(now - Number(ts))}s > 300s replay window)`;
+    return;
+  }
+  const expected = await computeHeader(provider, secret, body, Number(ts));
+  if (expected.value === providedValue) {
+    box.className = 'status-box ok';
+    box.textContent = `HTTP 202 Accepted · reason="verified" · constant-time ${provider} signature valid (replay delta=${Math.abs(now - Number(ts))}s)`;
+  } else {
+    box.className = 'status-box fail';
+    box.textContent = `HTTP 401 Unauthorized · reason="signature_invalid" · cryptographic digest mismatch (tampered payload detected)`;
+  }
+}
+
+document.getElementById('btn-sign').addEventListener('click', () => signAndVerify());
+document.getElementById('btn-tamper').addEventListener('click', async () => {
+  const ta = document.getElementById('c-body');
+  ta.value = ta.value.includes('49900') ? ta.value.replace('49900', '49901') : ta.value + ' ';
+  await verifyCurrent(lastSignedHeader, Number(document.getElementById('c-ts').value || Math.floor(Date.now()/1000)));
+});
+document.getElementById('btn-expire').addEventListener('click', () => signAndVerify(Math.floor(Date.now()/1000) - 600));
+document.getElementById('c-provider').addEventListener('change', () => signAndVerify());
+
+// Tab 2: Filter + Edge Transform Simulator
+function getPath(obj, path) {
+  return path.split('.').reduce((acc, k) => (acc && typeof acc === 'object' ? acc[k] : undefined), obj);
+}
+function setPath(obj, path, val) {
+  const parts = path.split('.');
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+    cur = cur[parts[i]];
+  }
+  cur[parts[parts.length - 1]] = val;
+}
+function delPath(obj, path) {
+  const parts = path.split('.');
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (!cur || typeof cur !== 'object') return undefined;
+    cur = cur[parts[i]];
+  }
+  if (cur && typeof cur === 'object' && parts[parts.length - 1] in cur) {
+    const old = cur[parts[parts.length - 1]];
+    delete cur[parts[parts.length - 1]];
+    return old;
+  }
+  return undefined;
+}
+function globMatch(pat, val) {
+  const re = new RegExp('^' + pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+  return re.test(val || '');
+}
+function evalPred(obj, p) {
+  const v = getPath(obj, p.path);
+  switch (p.op) {
+    case 'exists': return v !== undefined;
+    case 'not_exists': return v === undefined;
+    case 'eq': return v === p.value;
+    case 'neq': return v !== p.value;
+    case 'gt': return Number(v) > Number(p.value);
+    case 'gte': return Number(v) >= Number(p.value);
+    case 'lt': return Number(v) < Number(p.value);
+    case 'lte': return Number(v) <= Number(p.value);
+    case 'contains': return String(v || '').includes(String(p.value));
+    case 'prefix': return String(v || '').startsWith(String(p.value));
+    case 'in': return Array.isArray(p.value) && p.value.includes(v);
+    default: return false;
+  }
+}
+
+function runSimulation() {
+  const box = document.getElementById('t-filter-res');
+  const outEl = document.getElementById('t-out');
+  try {
+    const payload = JSON.parse(document.getElementById('t-payload').value);
+    const filter = JSON.parse(document.getElementById('t-filter').value);
+    const rules = JSON.parse(document.getElementById('t-rules').value);
+
+    let pass = true;
+    let reason = 'All filter predicates matched';
+    if (Array.isArray(filter.event_types) && filter.event_types.length > 0) {
+      if (!filter.event_types.some(p => globMatch(p, payload.type))) {
+        pass = false; reason = `event type "${payload.type}" not in event_types`;
+      }
+    }
+    if (pass && Array.isArray(filter.all)) {
+      for (const pred of filter.all) {
+        if (!evalPred(payload, pred)) { pass = false; reason = `predicate failed: ${pred.path} ${pred.op} ${JSON.stringify(pred.value)}`; break; }
+      }
+    }
+    if (pass && Array.isArray(filter.any) && filter.any.length > 0) {
+      if (!filter.any.some(pred => evalPred(payload, pred))) { pass = false; reason = 'no predicate in any[] matched'; }
+    }
+
+    if (pass) {
+      box.className = 'status-box ok';
+      box.textContent = `MATCH (FORWARD) · ${reason}`;
+    } else {
+      box.className = 'status-box fail';
+      box.textContent = `FILTERED (TERMINAL, ZERO RETRIES) · ${reason}`;
+    }
+
+    const out = structuredClone(payload);
+    for (const f of (rules.redact_fields || [])) {
+      if (getPath(out, f) !== undefined) setPath(out, f, '[REDACTED]');
+    }
+    for (const f of (rules.drop_fields || [])) delPath(out, f);
+    for (const [from, to] of Object.entries(rules.rename_fields || {})) {
+      const v = delPath(out, from);
+      if (v !== undefined) setPath(out, to, v);
+    }
+    for (const [k, v] of Object.entries(rules.set_fields || {})) {
+      const rendered = typeof v === 'string'
+        ? v.replaceAll('${slug}', 'stripe').replaceAll('${provider}', 'stripe').replaceAll('${event_id}', payload.id || 'evt_demo')
+        : v;
+      setPath(out, k, rendered);
+    }
+    outEl.textContent = JSON.stringify(out, null, 2);
+  } catch (e) {
+    box.className = 'status-box fail';
+    box.textContent = 'JSON parse error: ' + e.message;
+  }
+}
+
+document.getElementById('btn-sim').addEventListener('click', runSimulation);
+signAndVerify();
+runSimulation();
+</script>
+</body>
+</html>

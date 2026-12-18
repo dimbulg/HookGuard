@@ -129,6 +129,28 @@ jobs:
         working-directory: ${{ matrix.service }}
         run: go test ./...
 
+  rust-core:
+    name: Rust Zero-GC Core & CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/crates/*/Cargo.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: Test Rust workspace
+        working-directory: rust
+        run: cargo test --workspace
+      - name: Build release hookguard binary
+        working-directory: rust
+        run: cargo build --release --bin hookguard && ls -lh target/release/hookguard
+      - name: Verify live SIGKILL zero-loss chaos recovery
+        run: ./rust/target/release/hookguard bench --chaos --chaos-events 60
+
   ts-build:
     name: TypeScript Build
     runs-on: ubuntu-latest
@@ -213,7 +235,7 @@ jobs:
   compose-smoke:
     name: Compose Smoke E2E
     runs-on: ubuntu-latest
-    needs: [content-checks, go-tests, ts-build, preflight, dx-sdk, mcp-server]
+    needs: [content-checks, go-tests, rust-core, ts-build, preflight, dx-sdk, mcp-server]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4

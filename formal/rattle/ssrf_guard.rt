@@ -1,0 +1,78 @@
+// HookGuard Formal Specification: SSRF IPv4 Address Guard
+// Mirrors: rust/crates/hookguard-core/src/ssrf.rs (is_blocked_ip)
+//          forwarder/perf_fast.go (isBlockedIP)
+//
+// Notation: Anthropic Rattle / AnTT refinement-style pre/post-conditions.
+// Research specification artifact (production execution runs in audited Zero-GC Rust).
+
+module hookguard.formal.ssrf_guard;
+
+/// Octet-level predicate for non-routable / private / cloud-metadata IPv4 ranges.
+pure fn is_unspecified_v4(a: u8) -> bool {
+    a == 0u8                                           // 0.0.0.0/8 (RFC 1122)
+}
+
+pure fn is_loopback_v4(a: u8) -> bool {
+    a == 127u8                                         // 127.0.0.0/8 (RFC 1122)
+}
+
+pure fn is_rfc1918_v4(a: u8, b: u8) -> bool {
+    (a == 10u8)                                        // 10.0.0.0/8
+    || (a == 172u8 && b >= 16u8 && b <= 31u8)          // 172.16.0.0/12
+    || (a == 192u8 && b == 168u8)                      // 192.168.0.0/16
+}
+
+pure fn is_cgnat_v4(a: u8, b: u8) -> bool {
+    a == 100u8 && b >= 64u8 && b <= 127u8              // 100.64.0.0/10 (RFC 6598)
+}
+
+pure fn is_link_local_or_metadata_v4(a: u8, b: u8) -> bool {
+    a == 169u8 && b == 254u8                           // 169.254.0.0/16 (incl. 169.254.169.254 IMDS)
+}
+
+pure fn is_multicast_or_reserved_v4(a: u8) -> bool {
+    a >= 224u8                                         // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved + broadcast
+}
+
+pure fn is_documentation_or_bench_v4(a: u8, b: u8, c: u8) -> bool {
+    (a == 192u8 && b == 0u8 && (c == 0u8 || c == 2u8)) // 192.0.0.0/24, TEST-NET-1
+    || (a == 198u8 && (b == 18u8 || b == 19u8))        // 198.18.0.0/15 benchmark
+    || (a == 198u8 && b == 51u8 && c == 100u8)         // TEST-NET-2
+    || (a == 203u8 && b == 0u8 && c == 113u8)          // TEST-NET-3
+}
+
+/// Core SSRF IPv4 admission decision.
+/// Post-conditions guarantee that no private, loopback, CGNAT, link-local,
+/// cloud-metadata, multicast, documentation, or broadcast address can ever
+/// pass (`result == false`).
+fn is_blocked_ipv4(a: u8, b: u8, c: u8, d: u8) -> bool
+    requires(true)
+    ensures(is_unspecified_v4(a)                 ==> result == true)
+    ensures(is_loopback_v4(a)                    ==> result == true)
+    ensures(is_rfc1918_v4(a, b)                  ==> result == true)
+    ensures(is_cgnat_v4(a, b)                    ==> result == true)
+    ensures(is_link_local_or_metadata_v4(a, b)   ==> result == true)
+    ensures(is_multicast_or_reserved_v4(a)       ==> result == true)
+    ensures(is_documentation_or_bench_v4(a, b, c)==> result == true)
+    ensures((a == 169u8 && b == 254u8 && c == 169u8 && d == 254u8) ==> result == true)
+    ensures((a == 127u8 && b == 0u8 && c == 0u8 && d == 1u8)       ==> result == true)
+    ensures((a == 255u8 && b == 255u8 && c == 255u8 && d == 255u8) ==> result == true)
+{
+    let _ = d;
+    is_unspecified_v4(a)
+        || is_loopback_v4(a)
+        || is_rfc1918_v4(a, b)
+        || is_cgnat_v4(a, b)
+        || is_link_local_or_metadata_v4(a, b)
+        || is_multicast_or_reserved_v4(a)
+        || is_documentation_or_bench_v4(a, b, c)
+}
+
+/// Port admission invariant for outbound webhook delivery.
+fn is_allowed_scheme_and_port(is_https: bool, is_http: bool, port: u16) -> bool
+    requires(true)
+    ensures((!is_https && !is_http) ==> result == false)
+    ensures(port == 0u16            ==> result == false)
+{
+    (is_https || is_http) && port != 0u16
+}

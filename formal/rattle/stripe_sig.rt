@@ -1,0 +1,78 @@
+// HookGuard Formal Specification: Replay-Protected Constant-Time Signature Verification
+// Mirrors: rust/crates/hookguard-core/src/crypto.rs (Verifier::verify_fast)
+//          ingress/providers.go & cli/internal/signing/fast.go
+//
+// Invariants:
+//   1. Timestamp replay guard rejects expired or excessively future timestamps
+//      strictly outside `[-tolerance_sec, +tolerance_sec]`.
+//   2. 32-byte MAC comparison inspects every byte with constant-time XOR accumulation
+//      (no secret-dependent early exit).
+//   3. Key-rotation grace window accepts a request iff at least one candidate v1
+//      digest equals the expected HMAC-SHA256 digest.
+
+module hookguard.formal.stripe_sig;
+
+/// Signed replay-window check without signed overflow.
+fn timestamp_within_window(ts_unix: i64, now_unix: i64, tolerance_sec: i64) -> bool
+    requires(tolerance_sec > 0i64 && tolerance_sec <= 86400i64)
+    requires(now_unix >= 0i64 && now_unix <= 4102444800i64)
+    ensures(ts_unix <= 0i64 ==> result == false)
+    ensures(result == true  ==> (ts_unix > 0i64
+                                 && now_unix - ts_unix <= tolerance_sec
+                                 && ts_unix - now_unix <= tolerance_sec))
+{
+    if ts_unix <= 0i64 {
+        return false;
+    }
+    let delta: i64 = if now_unix >= ts_unix {
+        now_unix - ts_unix
+    } else {
+        ts_unix - now_unix
+    };
+    delta <= tolerance_sec
+}
+
+/// Constant-time 32-byte digest equality via full-width XOR accumulation.
+/// Executes the exact same loop iterations regardless of mismatch position.
+fn ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool
+    requires(true)
+    ensures(result == true  <==> (forall i: usize in 0..32 => a[i] == b[i]))
+    ensures(result == false <==> (exists i: usize in 0..32 => a[i] != b[i]))
+{
+    let mut diff: u8 = 0u8;
+    let mut i: usize = 0usize;
+    while i < 32usize
+        invariant(i <= 32usize)
+        invariant((diff == 0u8) <==> (forall j: usize in 0..i => a[j] == b[j]))
+    {
+        diff = diff | (a[i] ^ b[i]);
+        i = i + 1usize;
+    }
+    diff == 0u8
+}
+
+/// Combined Stripe v1 admission contract supporting up to K rotated signatures.
+fn verify_stripe_decision(
+    ts_unix: i64,
+    now_unix: i64,
+    tolerance_sec: i64,
+    candidate_count: usize,
+    any_candidate_matches: bool
+) -> bool
+    requires(tolerance_sec > 0i64 && tolerance_sec <= 86400i64)
+    requires(now_unix >= 0i64 && now_unix <= 4102444800i64)
+    ensures(candidate_count == 0usize ==> result == false)
+    ensures(!any_candidate_matches    ==> result == false)
+    ensures(!timestamp_within_window(ts_unix, now_unix, tolerance_sec) ==> result == false)
+    ensures(result == true ==> (candidate_count > 0usize
+                                && any_candidate_matches
+                                && timestamp_within_window(ts_unix, now_unix, tolerance_sec)))
+{
+    if candidate_count == 0usize {
+        return false;
+    }
+    if !timestamp_within_window(ts_unix, now_unix, tolerance_sec) {
+        return false;
+    }
+    any_candidate_matches
+}
