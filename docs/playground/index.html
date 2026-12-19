@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>HookGuard v0.7.0 — Bidirectional Zero-GC Rust Webhook OS Playground</title>
+<title>HookGuard v0.8.0 — Bidirectional Zero-GC Rust Webhook OS &amp; HA Cluster Playground</title>
 <style>
   :root {
     --bg: #070709;
@@ -307,7 +307,7 @@
   <!-- TAB 3: BIDIRECTIONAL WAAS, PORTAL & SINKS -->
   <section id="tab-waas" class="panel">
     <p style="margin-top:0; color:var(--muted); font-size:13.5px;">
-      Everything Convoy charges <strong>$999/mo</strong> for, Hookdeck charges <strong>$499/mo</strong> for, and Svix charges <strong>$490/mo</strong> for — shipped in one <strong>2.8 MB MIT Zero-GC Rust binary</strong> with zero paywalls.
+      Everything Convoy charges <strong>$999/mo</strong> for, Hookdeck charges <strong>$499/mo</strong> for, Svix charges <strong>$490/mo</strong> for, and Hookdeck Outpost ships separately — unified in one <strong>~3 MB MIT Zero-GC Rust binary</strong> that scales from 1 laptop to an <strong>Active-Active N-Node Kubernetes HA Cluster</strong> with <strong>12 Native Event Sinks</strong> and <strong>Enterprise mTLS</strong>.
     </p>
     <div class="grid-2">
       <div>
@@ -334,21 +334,39 @@
     "ttl_sec": 3600
   }'
 # Returns signed hg_ptl_... token, portal_url &amp; ready-to-embed &lt;iframe&gt;</pre>
+
+        <label style="margin-top:14px;">3. Active-Active Multi-Node HA Cluster + Enterprise mTLS</label>
+        <pre class="code">hookguard serve \
+  --cluster-redis redis://redis:6379 --cluster-mode all --node-id pod-1 \
+  --ca-cert /etc/certs/corp-ca.pem --mtls-cert client.pem --mtls-key key.pem \
+  --otlp-endpoint http://otel-collector:4318/v1/traces
+# Shared Redis Streams XREADGROUP + XAUTOCLAIM dead-pod failover + Global Dedupe</pre>
       </div>
       <div>
-        <label>3. Multi-Destination Event Sinks (Replaces Hookdeck Outpost)</label>
-        <pre class="code"># Mix HTTP webhooks + cloud queues + brokers in any route or fanout:
-https://api.customer.com/webhooks        # Standard Webhooks v1 + SSRF + Retry-After
-sqs+https://sqs.us-east-1.amazonaws.com/123456789012/events   # Native AWS SigV4
-redis://redis.internal:6379/billing_stream                     # Native RESP2 XADD
-nats://nats.internal:4222/billing.invoices                     # Native NATS PUB
-file:///var/log/hookguard/events.ndjson                        # Atomic NDJSON sink
-slack://hooks.slack.com/services/... | discord://discord.com/api/webhooks/...</pre>
+        <label>4. Interactive 12-Sink URI Builder (Surpasses Hookdeck Outpost · Zero SDK Bloat)</label>
+        <select id="sink-select" onchange="updateSinkPreview()" style="margin-bottom:10px;">
+          <option value="kafka">Apache Kafka / Redpanda (Native ProduceRequest v1 Wire)</option>
+          <option value="amqp">RabbitMQ / AMQP 0-9-1 (Native Persistent Basic.Publish)</option>
+          <option value="sqs">AWS SQS (Hardware ring AWS SigV4 SendMessage)</option>
+          <option value="eventbridge">AWS EventBridge (Hardware ring AWS SigV4 PutEvents)</option>
+          <option value="pubsub">Google Cloud Pub/Sub (REST :publish + traceparent)</option>
+          <option value="servicebus">Azure Service Bus (Native ring HMAC-SHA256 SAS)</option>
+          <option value="redis">Redis Streams (Native RESP2 XADD)</option>
+          <option value="nats">NATS (Native TCP PUB + PING/PONG flush)</option>
+          <option value="http">HTTP / HTTPS Webhook (Standard Webhooks v1 + mTLS)</option>
+          <option value="file">Local NDJSON File (Atomic DuckDB/ClickHouse sink)</option>
+          <option value="slack">Slack (Formatted Block Kit)</option>
+          <option value="discord">Discord (Rich Embeds)</option>
+        </select>
+        <pre id="sink-preview" class="code" style="min-height:190px;"># Apache Kafka / Redpanda (Zero librdkafka C dependencies)
+target_url: "kafka://redpanda.internal:9092/billing.stripe"
+protocol:   Kafka Binary Wire ProduceRequest v1 + IEEE CRC32 + leader ack
+security:   10ns SSRF IP/DNS guard · WAL durability · Circuit Breaker · DLQ</pre>
 
-        <label style="margin-top:14px;">4. Native OpenTelemetry OTLP/HTTP + Downstream Pacing</label>
-        <pre class="code">OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 \
-hookguard serve --config hookguard.endpoints.json --data ./wal
-# Per-endpoint: delivery_rate_per_sec, max_in_flight, auto_disable_after, Retry-After</pre>
+        <label style="margin-top:14px;">5. Kubernetes 3-Node HA Helm &amp; Terraform Deploy</label>
+        <pre class="code">helm upgrade --install hookguard ./deploy/helm/hookguard \
+  -f ./deploy/helm/hookguard/values-rust-ha.yaml
+# Official SDKs: Rust (sdk/rust) · Go (sdk/go) · TypeScript · Python</pre>
       </div>
     </div>
   </section>
@@ -431,6 +449,26 @@ hookguard bench --chaos</pre>
 </div>
 
 <script>
+function updateSinkPreview() {
+  const specs = {
+    kafka: '# Apache Kafka / Redpanda (Zero librdkafka C dependencies)\ntarget_url: "kafka://redpanda.internal:9092/billing.stripe"\nprotocol:   Kafka Binary Wire ProduceRequest v1 + IEEE CRC32 + leader ack\nsecurity:   10ns SSRF IP/DNS guard · WAL durability · Circuit Breaker · DLQ',
+    amqp: '# RabbitMQ / AMQP 0-9-1 (Zero async broker SDK bloat)\ntarget_url: "amqp://guest:guest@rabbitmq.internal:5672/billing_ex/invoice.paid"\nprotocol:   AMQP 0-9-1 PLAIN SASL + persistent Basic.Publish (delivery_mode=2)\nsecurity:   10ns SSRF IP/DNS guard · WAL durability · Circuit Breaker · DLQ',
+    sqs: '# AWS SQS (Hardware ring AWS Signature Version 4)\ntarget_url: "sqs+https://sqs.us-east-1.amazonaws.com/123456789012/webhooks"\nenv_vars:   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY [, AWS_SESSION_TOKEN]\nprotocol:   SigV4 SendMessage · Automatic region detection · Retry-After',
+    eventbridge: '# AWS EventBridge (Hardware ring AWS Signature Version 4)\ntarget_url: "eventbridge+https://events.us-west-2.amazonaws.com/billing-bus"\nenv_vars:   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY [, AWS_SESSION_TOKEN]\nprotocol:   SigV4 AWSEvents.PutEvents · Source=hookguard.<slug>',
+    pubsub: '# Google Cloud Pub/Sub REST :publish\ntarget_url: "pubsub+https://pubsub.googleapis.com/v1/projects/acme/topics/hooks:publish"\nenv_vars:   GCP_PUBSUB_TOKEN (or GOOGLE_OAUTH_ACCESS_TOKEN)\nprotocol:   Base64 payload + attributes (event_id, slug, event_type, traceparent)',
+    servicebus: '# Azure Service Bus (Native ring HMAC-SHA256 SharedAccessSignature)\ntarget_url: "servicebus+https://acme.servicebus.windows.net/webhooks/messages"\nenv_vars:   AZURE_SERVICEBUS_KEY_NAME + AZURE_SERVICEBUS_KEY (or AZURE_SERVICEBUS_TOKEN)\nprotocol:   SAS token + BrokerProperties (MessageId, Label)',
+    redis: '# Redis Streams (Native RESP2 XADD)\ntarget_url: "redis://:secret@redis.internal:6379/billing_stream"\nprotocol:   Native TCP RESP2 AUTH + XADD * id ... slug ... event_type ... payload ...',
+    nats: '# NATS (Native TCP PUB + PING/PONG flush)\ntarget_url: "nats://token@nats.internal:4222/billing.invoices"\nprotocol:   CONNECT + PUB <subject> + PING/PONG verification',
+    http: '# HTTP / HTTPS Webhook (Standard Webhooks v1 + Enterprise mTLS)\ntarget_url: "https://api.customer.com/webhooks"\nsecurity:   webhook-id / webhook-timestamp / webhook-signature · W3C traceparent · mTLS / Custom CA',
+    file: '# Local Atomic NDJSON Sink (DuckDB / ClickHouse Ready)\ntarget_url: "file:///var/log/hookguard/events.ndjson"\nrequires:   --allow-localhost (blocked by default under strict SSRF)',
+    slack: '# Slack Block Kit Sink\ntarget_url: "slack://hooks.slack.com/services/T00/B00/XXX"\nprotocol:   Formatted Slack Block Kit header + JSON preview',
+    discord: '# Discord Rich Embed Sink\ntarget_url: "discord://discord.com/api/webhooks/<id>/<token>"\nprotocol:   Formatted Discord Embed with event_type, event_id & JSON preview'
+  };
+  const el = document.getElementById('sink-select');
+  const out = document.getElementById('sink-preview');
+  if (el && out && specs[el.value]) out.textContent = specs[el.value];
+}
+
 const enc = new TextEncoder();
 
 document.querySelectorAll('.tab').forEach(btn => {

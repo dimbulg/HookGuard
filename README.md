@@ -5,8 +5,8 @@
 <h1 align="center">HookGuard</h1>
 
 <p align="center">
-  <strong>The Complete Bidirectional Webhook OS — 3.70M req/s verified edge · 1.36M req/s AES-256-GCM <code>fsync</code> WAL · 2.8 MB Zero-GC Rust binary (MIT, zero paywalls).</strong><br />
-  Everything Convoy ($999/mo), Hookdeck ($499/mo), Svix ($490/mo), Hookdeck Outpost, and ngrok charge for — unified in one MIT binary + horizontal Postgres/Redis cluster: <strong>16 inbound providers</strong>, <strong>outbound WaaS (<code>/o/publish</code>)</strong>, <strong>white-label embeddable customer portal (<code>&lt;iframe&gt;</code>)</strong>, <strong>multi-destination Event Sinks (HTTP, AWS SQS SigV4, Redis Streams, NATS, NDJSON, Slack, Discord)</strong>, <strong>native OpenTelemetry OTLP</strong>, <strong>downstream pacing &amp; auto-disable</strong>, and <strong>55ms <code>kill -9</code> zero-loss recovery</strong>.
+  <strong>The Complete Bidirectional Webhook OS — 3.70M req/s verified edge · 1.36M req/s AES-256-GCM <code>fsync</code> WAL · Active-Active Rust HA Cluster · 12 Native Event Sinks (MIT, zero paywalls).</strong><br />
+  Everything Convoy ($999/mo), Hookdeck ($499/mo), Svix ($490/mo), Hookdeck Outpost, and ngrok charge for — unified in one ~3 MB Zero-GC Rust binary scaling from laptop to multi-node Kubernetes HA: <strong>16 inbound providers</strong>, <strong>outbound WaaS (<code>/o/publish</code>)</strong>, <strong>white-label embeddable customer portal (<code>&lt;iframe&gt;</code>)</strong>, <strong>12 Event Sinks (HTTP, Kafka, RabbitMQ, AWS SQS &amp; EventBridge, GCP Pub/Sub, Azure Service Bus, Redis, NATS, NDJSON, Slack, Discord)</strong>, <strong>enterprise mTLS / Custom CA / Proxy</strong>, <strong>OpenTelemetry OTLP</strong>, and <strong>55ms <code>kill -9</code> zero-loss recovery</strong>.
 </p>
 
 <p align="center">
@@ -16,11 +16,16 @@
 <p align="center">
   <a href="https://github.com/dimbulg/HookGuard/actions/workflows/ci.yml"><img src="https://github.com/dimbulg/HookGuard/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20(0%20Paywalls)-ccff00?labelColor=060911" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/Flagship%20CLI-~2.7%20MB%20Zero--GC%20Rust-DEA584?logo=rust&logoColor=white" alt="Zero-GC Rust Binary" />
+  <img src="https://img.shields.io/badge/Flagship%20CLI-~3%20MB%20Zero--GC%20Rust-DEA584?logo=rust&logoColor=white" alt="Zero-GC Rust Binary" />
   <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/Verified%20Edge-3.70M%20req%2Fs-10B981" alt="3.70M req/s Verified Edge" /></a>
-  <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/AES--GCM%20fsync%20WAL-1.36M%20req%2Fs-10B981" alt="1.36M req/s Strict fsync WAL" /></a>
+  <a href="docs/SINKS.md"><img src="https://img.shields.io/badge/Event%20Sinks-12%20Native-10B981" alt="12 Native Event Sinks" /></a>
+  <a href="docs/HA_CLUSTERING.md"><img src="https://img.shields.io/badge/HA%20Cluster-Active--Active%20Rust-38BDF8" alt="Active-Active HA Rust Cluster" /></a>
   <a href="docs/PROVIDERS.md"><img src="https://img.shields.io/badge/Providers-16%20Built--In-10B981" alt="16 Built-in Providers" /></a>
   <a href="mcp/README.md"><img src="https://img.shields.io/badge/MCP-15%20Guarded%20Tools-6366F1" alt="Universal MCP Server" /></a>
+</p>
+
+<p align="center">
+  <img src="assets/demo-hero.svg" alt="HookGuard v0.8.0 Zero-GC Rust Benchmark, SIGKILL Chaos Proof & Active-Active HA Demo" width="900" />
 </p>
 
 ---
@@ -109,35 +114,36 @@ Full `v0.3.0` → `v0.4.0` → `v0.5.0` → `v0.6.0` methodology, POSIX `fsync(2
 
 ## Why HookGuard Beats Both Paid Enterprise SaaS & Source-Available Gateways
 
-Every competing platform makes you either pay **$490–$999+/mo**, run two separate systems (one for inbound, one for outbound), or accept source-available license restrictions (**ELv2** / **SSPL**). **HookGuard `v0.7.0`** ships **every enterprise feature under true OSI MIT**:
+Every competing platform makes you either pay **$490–$999+/mo**, run two separate systems (one for inbound, one for outbound), or accept source-available license restrictions (**ELv2** / **SSPL**). **HookGuard `v0.8.0`** ships **every enterprise feature under true OSI MIT**:
 
 - **Bidirectional Webhook OS (Inbound + Outbound WaaS):**
   - **Inbound (`POST /i/{slug}`):** Hardware-accelerated signature + replay verification for **16 built-in providers** (**Stripe, GitHub, Shopify, Slack, Standard Webhooks [Svix/Resend/Clerk/OpenAI/Supabase], Linear, Discord Ed25519, Paddle, Twitch EventSub, GitLab, Sentry, Vercel, Twilio, Telegram, Bitbucket, and Generic HMAC**).
   - **Outbound WaaS (`POST /o/publish`):** Publish once with `tenant_id`, `event_type`, and `idempotency_key` → WAL-backed topic fanout, 11-op filtering, edge transforms, Standard Webhooks v1 signing, and poison-endpoint **Auto-Disable**.
+- **Active-Active Multi-Node Zero-GC Rust HA Cluster (`--cluster-redis`) + Enterprise mTLS:**
+  - Scale the exact same ~3 MB Rust binary horizontally across N Kubernetes pods via native RESP2 Redis Streams (`XREADGROUP` + `XAUTOCLAIM` automatic dead-pod crash failover), global `SET NX EX` deduplication, live Portal/Route table sync across pods, and **Enterprise Outbound mTLS, Custom Root CA & Corporate Proxy** (`--ca-cert`, `--mtls-cert`, `--mtls-key`, `--outbound-proxy`). See [HA Clustering & Enterprise TLS](docs/HA_CLUSTERING.md).
 - **White-Label Embeddable Customer Portal (`GET /portal?token=...`) — Free (Convoy charges $999/mo, Svix $490/mo):**
-  - Mint short-lived HMAC-SHA256 tenant-scoped tokens via `POST /api/portal-sessions` and drop the ready-made `<iframe>` into your SaaS dashboard. Customers manage their own endpoints, topics, rate caps, secret rotations, test events, and replays with strict tenant isolation.
-- **Multi-Destination Event Sinks (Replaces Hookdeck Outpost with Zero SDK Bloat):**
-  - Route any inbound or outbound event to **`https://`**, **`sqs+https://`** (native AWS SigV4), **`redis://`** (native RESP2 Redis Streams `XADD`), **`nats://`** (native NATS `PUB`), **`file://`** (atomic NDJSON for DuckDB/ClickHouse), **`slack://`**, or **`discord://`** — all backed by WAL durability, retries, circuit breakers, and DLQ.
+  - Mint short-lived HMAC-SHA256 tenant-scoped tokens via `POST /api/portal-sessions` and drop the ready-made `<iframe>` into your SaaS dashboard. Customers manage their own endpoints, topics, rate caps, secret rotations, test events, and replays with strict tenant isolation — synced live across HA cluster pods.
+- **12 Native Multi-Destination Event Sinks (Surpasses Hookdeck Outpost · Zero Heavy SDK Bloat):**
+  - Route any inbound or outbound event to **`https://`**, **`kafka://`** (native Kafka Produce v1 wire), **`amqp://`** (native RabbitMQ AMQP 0-9-1), **`sqs+https://`** (AWS SigV4), **`eventbridge+https://`** (AWS SigV4 `PutEvents`), **`pubsub+https://`** (GCP Pub/Sub), **`servicebus+https://`** (Azure SAS HMAC-SHA256), **`redis://`** (RESP2 Streams), **`nats://`** (NATS `PUB`), **`file://`** (atomic NDJSON), **`slack://`**, or **`discord://`**. See [12 Event Sinks Reference](docs/SINKS.md).
 - **Native OpenTelemetry OTLP/HTTP + Downstream Pacing (Replaces Convoy $999/mo + Hookdeck $499/mo):**
-  - Propagate W3C `traceparent` end-to-end and export batched OTLP/HTTP JSON spans via `OTEL_EXPORTER_OTLP_ENDPOINT` (Jaeger, Grafana Tempo, Datadog, Honeycomb, SigNoz).
-  - Protect fragile downstream databases during traffic spikes with per-endpoint **`delivery_rate_per_sec`**, **`max_in_flight`** concurrency caps, **`Retry-After`** header respect, and configurable linear/exponential backoff.
-- **Instant Zero-Account Dev Tunnel + AI SRE + 15-Tool MCP Server:**
-  - Replace `ngrok` with `hookguard dev --public`, triage DLQ failures with Zero-Key SRE heuristics or redacted multi-LLM diagnostics, and connect Claude Code, Cursor, OpenAI Codex, or Grok Build via the 15-tool MCP server.
+  - Propagate W3C `traceparent` end-to-end (across both Rust and Go clusters) and export batched OTLP/HTTP JSON spans via `OTEL_EXPORTER_OTLP_ENDPOINT`. Protect fragile downstream services with **`delivery_rate_per_sec`**, **`max_in_flight`**, **`Retry-After`**, and **`auto_disable_after`**.
+- **4 Official SDKs (Rust, Go, TypeScript, Python), Terraform / OpenTofu, Helm HA & 15-Tool MCP Server:**
+  - Replace `ngrok` with `hookguard dev --public`, install via `curl` or Homebrew (`brew tap dimbulg/hookguard https://github.com/dimbulg/HookGuard && brew install hookguard`), deploy via Helm HA or Terraform, and connect AI agents via the 15-tool MCP server.
 
-| Capability | **HookGuard `v0.7.0`** | **Hookdeck** | **Convoy** | **Svix** | **Outpost** | **Hook0** |
+| Capability | **HookGuard `v0.8.0`** | **Hookdeck** | **Convoy** | **Svix** | **Outpost** | **Hook0** |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **OSI License & Self-Hosted Price** | **MIT ($0 forever)** | Closed ($39–$499+/mo) | ELv2 (**$999/mo** Pro) | MIT / $490+/mo Cloud | Apache 2.0 | SSPL v1 |
 | **Direction (Inbound + Outbound WaaS)** | **Bidirectional** | Inbound only | Bidirectional | Outbound only | Outbound only | Outbound only |
-| **Zero-Infra Single Binary (`serve` + WAL + UI)** | **Yes (2.8 MB Rust)** | No | No | No | No | No |
+| **Zero-Infra Binary → Active-Active HA Cluster** | **Yes (~3 MB Rust HA)** | Managed only | Cluster only | Cluster only | Cluster only | Cluster only |
 | **Verified Edge / Strict `fsync` AES-GCM WAL** | **3.70M / 1.36M req/s** | Unlisted | Unlisted | Unlisted | Unlisted | Unlisted |
 | **Live `SIGKILL` (`kill -9`) Zero-Loss Proof** | **Yes (`55ms` · 0 lost)** | No | No | No | No | No |
-| **White-Label Embeddable Customer Portal** | **Yes (MIT)** | No | **$999/mo** | **$490+/mo** | No | No |
-| **Event Sinks (HTTP, AWS SQS, Redis, NATS, File, Slack/Discord)** | **Yes (MIT)** | Paid | Partial | HTTP only | Yes | HTTP only |
+| **White-Label Embeddable Customer Portal** | **Yes (MIT, HA-synced)** | No | **$999/mo** | **$490+/mo** | No | No |
+| **12 Event Sinks (Kafka, RabbitMQ, SQS, EventBridge, Pub/Sub, Azure SB, Redis, NATS, HTTP, File, Slack, Discord)** | **Yes (MIT · 12 sinks)** | Paid | Partial | HTTP only | 7 sinks | HTTP only |
+| **Enterprise Outbound mTLS, Custom Root CA & Proxy** | **Yes (MIT)** | Enterprise | Enterprise | Enterprise | No | No |
 | **Native OpenTelemetry OTLP + W3C `traceparent`** | **Yes (MIT)** | Enterprise | **$999/mo** | Enterprise | Partial | Yes |
-| **Downstream Pacing (`delivery_rate_per_sec`, `max_in_flight`, `Retry-After`)** | **Yes (MIT)** | Core paid | Yes | Partial | Yes | No |
+| **Downstream Pacing & Poison Auto-Disable** | **Yes (MIT)** | Core paid | **$999/mo** | Partial | Yes | No |
 | **16 Inbound Providers + Edge PII Redaction & Transforms** | **Yes (MIT)** | Paid | **$999/mo** | Outbound | No | No |
-| **Zero-Account Public HTTPS Tunnel (`dev --public`)** | **Yes (MIT)** | Account req | CLI | CLI | No | No |
-| **Zero-Key SRE + Multi-LLM Triage & 15-Tool MCP Server** | **Yes (MIT)** | No | No | No | MCP sink | No |
+| **Zero-Account HTTPS Tunnel + 4 SDKs + Terraform + 15-Tool MCP** | **Yes (MIT)** | Partial | Partial | Partial | Partial | No |
 
 See the full TCO analysis in [How HookGuard Compares](docs/COMPARISON.md) and drop-in guides in [5-Minute Migration Guides](docs/MIGRATION.md).
 
@@ -245,17 +251,16 @@ cd HookGuard
 
 ## Architecture
 
+<p align="center">
+  <img src="assets/architecture-v08.svg" alt="HookGuard v0.8.0 Bidirectional Webhook OS and Active-Active HA Architecture" width="940" />
+</p>
+
 ```mermaid
 flowchart LR
-  P["Producers (12 Providers)<br/>Stripe · GitHub · Shopify · Slack · Discord<br/>Paddle · Twitch · GitLab · Sentry · Std Webhooks"] -->|"POST /i/{slug}"| EDGE["Single-Binary Mode: Zero-GC Rust hookguard serve (2.6 MB)<br/>Thread-per-Core mio HTTP/1.1 (3.70M req/s · 0.98ms max P=1)<br/>11-Op Filter · Edge Transforms · SSRF Guard · SIGHUP Reload"]
-  EDGE -->|"Non-Blocking Group-Commit fsync (1.36M/s) + AES-256-GCM"| WAL[("Hardware-CRC32C WAL<br/>State Machine Recovery<br/>0 Loss Across kill -9 (55ms)")]
-  EDGE -->|"Std Webhooks v1 + CB + Retries"| T["Your Services<br/>(Primary + Fanout Targets)"]
-  EDGE -->|"Embedded :4040 UI + /metrics"| UI["Obsidian Control Plane<br/>Live Sparkline · DLQ SRE · Filter &amp; Transform Sim"]
-
-  P -.->|"Cluster Scale: Same GitOps Manifest"| I["ingress (Go)<br/>Group-Commit PostgreSQL UNNEST<br/>+ Pipelined Redis Streams XADD"]
-  I -.-> PG[("PostgreSQL 15+ &amp; Redis Streams")]
-  PG -.-> F["forwarder (Go) + management (Next.js 15)<br/>+ 15-Tool MCP Server + cron"]
-  F -.-> T
+  P["Producers (16 Providers)<br/>Stripe · GitHub · Shopify · Slack · Discord · Vercel<br/>Twilio · Telegram · Bitbucket · Paddle · Std Webhooks"] -->|"POST /i/{slug} or /o/publish"| EDGE["Zero-GC Rust Gateway (~3 MB · Single Node or N-Node HA)<br/>mio HTTP/1.1 (3.70M req/s) · 11-Op Filter · Edge Transforms<br/>Embeddable /portal · mTLS/CA/Proxy · OTLP · Pacing"]
+  EDGE -->|"Strict fsync AES-GCM WAL (1.36M/s)"| WAL[("Hardware-CRC32C WAL<br/>55ms kill -9 Recovery")]
+  EDGE <-->|"Active-Active HA (--cluster-redis)"| REDIS[("Redis Streams HA Bus<br/>XREADGROUP + XAUTOCLAIM<br/>Global Dedupe + Portal Sync")]
+  EDGE -->|"12 Native Event Sinks"| T["HTTP/mTLS · Kafka · RabbitMQ<br/>SQS · EventBridge · Pub/Sub · Azure SB<br/>Redis · NATS · NDJSON · Slack · Discord"]
 ```
 
 ---
@@ -279,6 +284,14 @@ verify := hookguard.VerifyMiddleware([]string{os.Getenv("HOOKGUARD_OUTBOUND_SECR
 http.Handle("/webhooks", verify(myWebhookHandler))
 ```
 
+**Rust** ([`sdk/rust`](sdk/rust/README.md)):
+
+```rust
+use hookguard_sdk::verify_standard_webhook;
+
+verify_standard_webhook(&secret, msg_id, ts, sig, raw_body, 300, None)?;
+```
+
 **Python / FastAPI / Flask** ([`sdk/python`](sdk/python/README.md)):
 
 ```python
@@ -287,7 +300,7 @@ from hookguard import verify_standard_webhook
 verified = verify_standard_webhook(raw_body, request.headers, os.environ["HOOKGUARD_OUTBOUND_SECRET"])
 ```
 
-See [Provider Verification, Edge Deduplication & Outbound Signing Guide](docs/PROVIDERS.md) for all 12 supported providers and key-rotation grace windows.
+See [Provider Verification, Edge Deduplication & Outbound Signing Guide](docs/PROVIDERS.md) for all 16 supported providers and key-rotation grace windows.
 
 ---
 
@@ -322,16 +335,20 @@ Ready-to-paste JSON/TOML configs for **Cursor**, **OpenAI Codex**, and **Claude 
 | [`management/`](management) | Next.js 15 / TS | Unified dark control-plane UI, Live Filter & Dedupe Simulator, RBAC/multi-tenant REST API, GitOps sync, local SRE + redacted multi-LLM DLQ triage |
 | [`cron/`](cron) | Go 1.24+ | Daily payload partition cleanup (`SUCCESS`/`FAILED`/`FILTERED` terminal safety guard) and audit retention |
 | [`mcp/`](mcp) | TypeScript / stdio | 15-tool Universal MCP server for Claude Code, Cursor, Codex, and Grok Build |
-| [`sdk/`](sdk) | TS · Go · Python | Zero-dependency typed API clients + Standard Webhooks v1.0 verifiers matching [`openapi/hookguard.v1.yaml`](openapi/hookguard.v1.yaml) |
+| [`sdk/`](sdk) | Rust · TS · Go · Python | Zero-dependency typed API clients + Standard Webhooks v1.0 verifiers (`sdk/rust`, `sdk/go`, `sdk/typescript`, `sdk/python`) matching [`openapi/hookguard.v1.yaml`](openapi/hookguard.v1.yaml) |
+| [`deploy/`](deploy/terraform/README.md) | Helm · Terraform / OpenTofu | Turnkey 3-node Zero-GC Rust HA Helm profile (`values-rust-ha.yaml`), Go/Next.js cluster chart, and declarative Terraform / OpenTofu IaC modules (`deploy/terraform/`) |
 
 ## Documentation
 
 - [Live Interactive Playground (Browser)](https://dimbulg.github.io/HookGuard/) ([`docs/playground/index.html`](docs/playground/index.html))
+- [Active-Active HA Clustering & Enterprise mTLS Guide](docs/HA_CLUSTERING.md)
+- [12 Native Multi-Destination Event Sinks Reference](docs/SINKS.md)
 - [Benchmarks & Performance Engineering](docs/BENCHMARKS.md)
 - [How HookGuard Compares & Annual TCO (Hookdeck, Convoy, Svix, Outpost, Hook0)](docs/COMPARISON.md)
 - [5-Minute Migration Guides (Hookdeck, Svix, Convoy, Outpost, ngrok)](docs/MIGRATION.md)
 - [Formal Verification Specs (Rattle / AnTT Contracts)](formal/rattle/README.md)
 - [Provider Verification (16 Built-In), Edge Deduplication & Outbound Signing](docs/PROVIDERS.md)
+- [Terraform / OpenTofu Modules](deploy/terraform/README.md) · [Kubernetes Helm Chart](deploy/helm/hookguard/README.md)
 - [Load Testing Guide](docs/LOAD_TESTING.md) & [Sizing Guide](docs/SIZING_GUIDE.md)
 - [Operations Runbook](docs/OPERATIONS_RUNBOOK.md), [Delivery Invariants](docs/DELIVERY_INVARIANTS.md) & [Security Policy](SECURITY.md)
 - [Homebrew Formula](Formula/hookguard.rb) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)

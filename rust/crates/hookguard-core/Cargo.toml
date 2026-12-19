@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Zero-GC Rust webhook verification (12 providers, hardware ring assembly), hardware CRC32C + AES-256-GCM WAL, 11-op JSON filter, edge payload transforms & 10ns SSRF guard"
+homepage = "https://dimbulg.github.io/HookGuard/"
+description = "Zero-GC Rust webhook verification (16 providers, ring assembly), AES-256-GCM CRC32C WAL, 12 Event Sinks (Kafka/RabbitMQ/SQS/EventBridge/PubSub/AzureSB), Active-Active Redis HA cluster, OTLP & 10ns SSRF guard"
+keywords = ["webhooks", "kafka", "rabbitmq", "wal", "standard-webhooks"]
 
 [dependencies]
 base64 = "0.22"

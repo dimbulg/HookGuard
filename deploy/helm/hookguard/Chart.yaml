@@ -2,8 +2,8 @@ apiVersion: v2
 name: hookguard
 description: Self-hosted inbound webhook gateway, durable delivery control plane, and replay engine
 type: application
-version: 0.7.0
-appVersion: "0.7.0"
+version: 0.8.0
+appVersion: "0.8.0"
 keywords:
   - webhooks
   - gateway

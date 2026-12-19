@@ -1,6 +1,10 @@
+use crate::tls::{build_outbound_agent, OutboundTransportConfig, OutboundTransportSummary};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::Utc;
+use hookguard_core::cluster::{
+    ClusterConfig, ClusterCoordinator, ClusterEventEnvelope, ClusterRole, NodeHeartbeat,
+};
 use hookguard_core::crypto::{OutboundSigner, Provider, Verifier, VerifyResult};
 use hookguard_core::filter::{CompiledFilter, FilterRules, EVENT_TYPE_HEADERS};
 use hookguard_core::guard::{
@@ -10,8 +14,10 @@ use hookguard_core::guard::{
 use hookguard_core::otel::{OtlpTracer, TraceContext};
 use hookguard_core::portal::{PortalClaims, PortalTokenSigner};
 use hookguard_core::sinks::{
-    build_signed_sqs_request, deliver_file_ndjson, deliver_nats, deliver_redis_stream,
-    format_discord_sink_body, format_slack_sink_body, validate_sink_target, SinkKind,
+    build_azure_servicebus_request, build_gcp_pubsub_request, build_signed_eventbridge_request,
+    build_signed_sqs_request, deliver_file_ndjson, deliver_kafka, deliver_nats, deliver_rabbitmq,
+    deliver_redis_stream, format_discord_sink_body, format_slack_sink_body, validate_sink_target,
+    SignedHttpSinkRequest, SinkKind,
 };
 use hookguard_core::ssrf::{resolve_and_check_addr, validate_outbound_url};
 use hookguard_core::transform::{TransformContext, TransformRules};
@@ -153,6 +159,11 @@ pub struct GatewayConfig {
     pub wal_sync_mode: SyncMode,
     pub wal_shards: usize,
     pub wal_encryption_key: Option<[u8; 32]>,
+    pub transport: OutboundTransportConfig,
+    pub cluster_redis_url: String,
+    pub cluster_node_id: String,
+    pub cluster_role: ClusterRole,
+    pub cluster_claim_idle_ms: u64,
     pub worker_count: usize,
     pub ring_capacity: usize,
     pub disable_history: bool,
@@ -187,6 +198,11 @@ impl Default for GatewayConfig {
             wal_sync_mode: SyncMode::GroupCommit,
             wal_shards: 0,
             wal_encryption_key: None,
+            transport: OutboundTransportConfig::default(),
+            cluster_redis_url: String::new(),
+            cluster_node_id: String::new(),
+            cluster_role: ClusterRole::All,
+            cluster_claim_idle_ms: 30_000,
             worker_count: 32,
             ring_capacity: 500,
             disable_history: false,
@@ -292,6 +308,7 @@ struct DeliveryJob {
     max_retries: usize,
     timeout_ms: u64,
     is_replay: bool,
+    cluster_stream_id: Option<String>,
 }
 
 struct JobQueue {
@@ -374,6 +391,59 @@ impl HistoryState {
     }
 }
 
+#[derive(Default)]
+struct SinkCounters {
+    http: AtomicI64,
+    redis_stream: AtomicI64,
+    nats: AtomicI64,
+    kafka: AtomicI64,
+    rabbitmq: AtomicI64,
+    aws_sqs: AtomicI64,
+    aws_eventbridge: AtomicI64,
+    gcp_pubsub: AtomicI64,
+    azure_servicebus: AtomicI64,
+    file_ndjson: AtomicI64,
+    slack: AtomicI64,
+    discord: AtomicI64,
+}
+
+impl SinkCounters {
+    fn inc(&self, kind: SinkKind) {
+        let ctr = match kind {
+            SinkKind::Http => &self.http,
+            SinkKind::RedisStream => &self.redis_stream,
+            SinkKind::Nats => &self.nats,
+            SinkKind::Kafka => &self.kafka,
+            SinkKind::RabbitMq => &self.rabbitmq,
+            SinkKind::AwsSqs => &self.aws_sqs,
+            SinkKind::AwsEventBridge => &self.aws_eventbridge,
+            SinkKind::GcpPubSub => &self.gcp_pubsub,
+            SinkKind::AzureServiceBus => &self.azure_servicebus,
+            SinkKind::FileNdjson => &self.file_ndjson,
+            SinkKind::Slack => &self.slack,
+            SinkKind::Discord => &self.discord,
+        };
+        ctr.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> [(&'static str, i64); 12] {
+        [
+            ("http", self.http.load(Ordering::Relaxed)),
+            ("redis_stream", self.redis_stream.load(Ordering::Relaxed)),
+            ("nats", self.nats.load(Ordering::Relaxed)),
+            ("kafka", self.kafka.load(Ordering::Relaxed)),
+            ("rabbitmq", self.rabbitmq.load(Ordering::Relaxed)),
+            ("aws_sqs", self.aws_sqs.load(Ordering::Relaxed)),
+            ("aws_eventbridge", self.aws_eventbridge.load(Ordering::Relaxed)),
+            ("gcp_pubsub", self.gcp_pubsub.load(Ordering::Relaxed)),
+            ("azure_servicebus", self.azure_servicebus.load(Ordering::Relaxed)),
+            ("file_ndjson", self.file_ndjson.load(Ordering::Relaxed)),
+            ("slack", self.slack.load(Ordering::Relaxed)),
+            ("discord", self.discord.load(Ordering::Relaxed)),
+        ]
+    }
+}
+
 pub struct Gateway {
     cfg: GatewayConfig,
     started_at: Instant,
@@ -389,8 +459,14 @@ pub struct Gateway {
     workers: Mutex<Vec<JoinHandle<()>>>,
     alert_cooldown: Mutex<HashMap<String, Instant>>,
     agent: ureq::Agent,
+    transport_summary: OutboundTransportSummary,
     tracer: Option<Arc<OtlpTracer>>,
     portal_signer: PortalTokenSigner,
+    cluster: Option<Arc<ClusterCoordinator>>,
+    cluster_stop: Arc<AtomicBool>,
+    cluster_threads: Mutex<Vec<JoinHandle<()>>>,
+    cluster_routes_rev: AtomicI64,
+    sink_counters: SinkCounters,
 
     // Live atomic metrics
     pub recovered_pending: AtomicI64,
@@ -406,6 +482,9 @@ pub struct Gateway {
     pub deliveries_failed: AtomicI64,
     pub deliveries_dlq: AtomicI64,
     pub payload_bytes_total: AtomicI64,
+    pub cluster_enqueued: AtomicI64,
+    pub cluster_consumed: AtomicI64,
+    pub cluster_xautoclaim_recovered: AtomicI64,
 }
 
 pub fn load_manifest_file(path: &PathBuf, default_max_retries: usize) -> Result<BTreeMap<String, RoutePolicy>, String> {
@@ -535,11 +614,7 @@ impl Gateway {
             None
         };
 
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(10))
-            .timeout_write(Duration::from_secs(10))
-            .build();
+        let (agent, transport_summary) = build_outbound_agent(&cfg.transport)?;
 
         let tracer = if !cfg.otlp_endpoint.trim().is_empty() {
             let otlp_agent = agent.clone();
@@ -565,6 +640,29 @@ impl Gateway {
         };
         let portal_signer = PortalTokenSigner::new(&portal_key_bytes);
 
+        let cluster = if !cfg.cluster_redis_url.trim().is_empty() {
+            let node_id = if !cfg.cluster_node_id.trim().is_empty() {
+                cfg.cluster_node_id.trim().to_owned()
+            } else {
+                std::env::var("HOSTNAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("hg-{}", fast_random_hex(4)))
+            };
+            let mut cc = ClusterConfig::new(
+                cfg.cluster_redis_url.trim().to_owned(),
+                node_id,
+                cfg.cluster_role,
+                !cfg.strict_ssrf,
+            );
+            if cfg.cluster_claim_idle_ms > 0 {
+                cc.claim_idle_ms = cfg.cluster_claim_idle_ms;
+            }
+            Some(Arc::new(ClusterCoordinator::connect(cc)?))
+        } else {
+            None
+        };
+
         let compiled = compile_routes(&cfg, &default_verifier, &default_signer, &default_filter);
 
         let gw = Arc::new(Self {
@@ -582,8 +680,14 @@ impl Gateway {
             workers: Mutex::new(Vec::new()),
             alert_cooldown: Mutex::new(HashMap::new()),
             agent,
+            transport_summary,
             tracer,
             portal_signer,
+            cluster,
+            cluster_stop: Arc::new(AtomicBool::new(false)),
+            cluster_threads: Mutex::new(Vec::new()),
+            cluster_routes_rev: AtomicI64::new(0),
+            sink_counters: SinkCounters::default(),
             recovered_pending: AtomicI64::new(0),
             config_reloads: AtomicI64::new(0),
             webhooks_accepted: AtomicI64::new(0),
@@ -597,6 +701,9 @@ impl Gateway {
             deliveries_failed: AtomicI64::new(0),
             deliveries_dlq: AtomicI64::new(0),
             payload_bytes_total: AtomicI64::new(0),
+            cluster_enqueued: AtomicI64::new(0),
+            cluster_consumed: AtomicI64::new(0),
+            cluster_xautoclaim_recovered: AtomicI64::new(0),
         });
 
         // Recover WAL state machine before starting ingress!
@@ -691,22 +798,109 @@ impl Gateway {
             }
         }
 
-        // Start bounded outbound delivery workers.
-        let worker_n = cfg.worker_count.max(1);
-        let mut handles = Vec::with_capacity(worker_n);
-        for i in 0..worker_n {
-            let gw_clone = Arc::clone(&gw);
-            let h = thread::Builder::new()
-                .name(format!("hg-worker-{i}"))
+        // Start bounded outbound delivery workers (skipped on ingress-only cluster nodes).
+        let run_workers = gw
+            .cluster
+            .as_ref()
+            .map(|c| c.config().role.runs_workers())
+            .unwrap_or(true);
+        if run_workers {
+            let worker_n = cfg.worker_count.max(1);
+            let mut handles = Vec::with_capacity(worker_n);
+            for i in 0..worker_n {
+                let gw_clone = Arc::clone(&gw);
+                let h = thread::Builder::new()
+                    .name(format!("hg-worker-{i}"))
+                    .spawn(move || {
+                        while let Some(job) = gw_clone.jobs.pop() {
+                            gw_clone.deliver_job(job);
+                        }
+                    })
+                    .map_err(|e| format!("spawn worker {i}: {e}"))?;
+                handles.push(h);
+            }
+            *gw.workers.lock().unwrap() = handles;
+        }
+
+        // Start Active-Active Multi-Node HA Cluster threads (heartbeat, route sync, XREADGROUP + XAUTOCLAIM).
+        if let Some(ref coord) = gw.cluster {
+            if let Ok(Some((rev, raw))) = coord.fetch_routes_if_newer(0) {
+                gw.apply_cluster_routes_json(rev, &raw);
+            } else {
+                gw.sync_routes_to_cluster();
+            }
+            let _ = coord.send_heartbeat(&gw.build_node_heartbeat());
+
+            let mut c_threads = Vec::new();
+
+            // Maintenance thread: node heartbeat (5s), route/portal sync (2s), XAUTOCLAIM crash takeover (5s).
+            let gw_m = Arc::clone(&gw);
+            let coord_m = Arc::clone(coord);
+            let stop_m = Arc::clone(&gw.cluster_stop);
+            if let Ok(th) = thread::Builder::new()
+                .name("hg-cluster-maint".into())
                 .spawn(move || {
-                    while let Some(job) = gw_clone.jobs.pop() {
-                        gw_clone.deliver_job(job);
+                    let mut ticks = 0u64;
+                    while !stop_m.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(500));
+                        if stop_m.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        ticks += 1;
+                        if ticks % 4 == 0 {
+                            let cur_rev = gw_m.cluster_routes_rev.load(Ordering::Relaxed);
+                            if let Ok(Some((rev, raw))) = coord_m.fetch_routes_if_newer(cur_rev) {
+                                gw_m.apply_cluster_routes_json(rev, &raw);
+                            }
+                        }
+                        if ticks % 10 == 0 {
+                            let _ = coord_m.send_heartbeat(&gw_m.build_node_heartbeat());
+                            if coord_m.config().role.runs_workers() {
+                                if let Ok(claimed) = coord_m.autoclaim_stale(16) {
+                                    for (sid, env) in claimed {
+                                        gw_m.cluster_xautoclaim_recovered
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        gw_m.enqueue_cluster_envelope_locally(sid, env);
+                                    }
+                                }
+                            }
+                        }
                     }
                 })
-                .map_err(|e| format!("spawn worker {i}: {e}"))?;
-            handles.push(h);
+            {
+                c_threads.push(th);
+            }
+
+            // Consumer group worker loop (`XREADGROUP`) on worker/all nodes.
+            if coord.config().role.runs_workers() {
+                let gw_c = Arc::clone(&gw);
+                let coord_c = Arc::clone(coord);
+                let stop_c = Arc::clone(&gw.cluster_stop);
+                if let Ok(th) = thread::Builder::new()
+                    .name("hg-cluster-consumer".into())
+                    .spawn(move || {
+                        while !stop_c.load(Ordering::Relaxed) {
+                            match coord_c.read_group_batch(16, 250) {
+                                Ok(entries) => {
+                                    for (sid, env) in entries {
+                                        gw_c.cluster_consumed.fetch_add(1, Ordering::Relaxed);
+                                        gw_c.enqueue_cluster_envelope_locally(sid, env);
+                                    }
+                                }
+                                Err(_) => {
+                                    if !stop_c.load(Ordering::Relaxed) {
+                                        thread::sleep(Duration::from_millis(500));
+                                    }
+                                }
+                            }
+                        }
+                    })
+                {
+                    c_threads.push(th);
+                }
+            }
+            *gw.cluster_threads.lock().unwrap() = c_threads;
         }
-        *gw.workers.lock().unwrap() = handles;
 
         // Auto-redeliver every crash-interrupted PENDING event from the WAL!
         if !pending_to_deliver.is_empty() {
@@ -737,12 +931,236 @@ impl Gateway {
                     max_retries: p.max_retries,
                     timeout_ms: p.timeout_ms,
                     is_replay: false,
+                    cluster_stream_id: None,
                 });
             }
             gw.recovered_pending.store(enqueued, Ordering::Relaxed);
         }
 
         Ok(gw)
+    }
+
+    pub fn transport_summary(&self) -> &OutboundTransportSummary {
+        &self.transport_summary
+    }
+
+    pub fn cluster_node_id(&self) -> Option<&str> {
+        self.cluster.as_ref().map(|c| c.config().node_id.as_str())
+    }
+
+    fn build_node_heartbeat(&self) -> NodeHeartbeat {
+        let (node_id, role) = match self.cluster {
+            Some(ref c) => (c.config().node_id.clone(), c.config().role.as_str().to_owned()),
+            None => ("standalone".to_owned(), "standalone".to_owned()),
+        };
+        NodeHeartbeat {
+            node_id,
+            role,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            unix_ts: now_unix_secs(),
+            webhooks_accepted: self.webhooks_accepted.load(Ordering::Relaxed),
+            deliveries_success: self.deliveries_success.load(Ordering::Relaxed),
+            deliveries_dlq: self.deliveries_dlq.load(Ordering::Relaxed),
+            xautoclaim_recovered: self.cluster_xautoclaim_recovered.load(Ordering::Relaxed),
+        }
+    }
+
+    fn sync_routes_to_cluster(&self) {
+        let Some(ref coord) = self.cluster else {
+            return;
+        };
+        let routes = self.routes.read().unwrap().clone();
+        let endpoints: Vec<GitOpsEndpoint> = routes
+            .values()
+            .map(|r| {
+                let target_url = r.policy.targets.first().cloned().unwrap_or_default();
+                let fanout_target_urls = if r.policy.targets.len() > 1 {
+                    r.policy.targets[1..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                GitOpsEndpoint {
+                    slug: r.policy.slug.clone(),
+                    target_url,
+                    fanout_target_urls,
+                    is_active: Some(r.policy.active && !r.auto_disabled.load(Ordering::Relaxed)),
+                    ingress_provider: r.policy.provider.as_str().to_owned(),
+                    ingress_hmac_secret: r.policy.secret.clone(),
+                    outbound_signing_secret: r.policy.outbound_secret.clone(),
+                    ingress_dedupe_window_sec: r.policy.dedupe_window_sec,
+                    delivery_timeout_ms: r.policy.timeout_ms,
+                    delivery_filter_rules: r.policy.filter_rules.clone(),
+                    delivery_transform_rules: r.policy.transform_rules.clone(),
+                    custom_headers: r.policy.custom_headers.clone(),
+                    rate_limit_per_sec: r.policy.rate_limit_per_sec,
+                    rate_limit_burst: r.policy.rate_limit_burst,
+                    circuit_breaker_threshold: r.policy.cb_threshold,
+                    circuit_breaker_cooldown_sec: r.policy.cb_cooldown_sec,
+                    tenant_id: r.policy.tenant_id.clone(),
+                    direction: r.policy.direction.clone(),
+                    delivery_rate_per_sec: r.policy.delivery_rate_per_sec,
+                    max_in_flight: r.policy.max_in_flight,
+                    auto_disable_after: r.policy.auto_disable_after,
+                    retry_strategy: r.policy.retry_strategy.clone(),
+                    retry_base_delay_ms: r.policy.retry_base_delay_ms,
+                }
+            })
+            .collect();
+        let manifest = GitOpsManifest {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            endpoints,
+        };
+        if let Ok(raw) = serde_json::to_vec(&manifest) {
+            if let Ok(rev) = coord.publish_routes_state(&raw) {
+                self.cluster_routes_rev.store(rev, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn apply_cluster_routes_json(&self, rev: i64, raw: &[u8]) {
+        let Ok(manifest) = serde_json::from_slice::<GitOpsManifest>(raw) else {
+            return;
+        };
+        let mut policies = BTreeMap::new();
+        for ep in manifest.endpoints {
+            let slug = ep.slug.trim().to_owned();
+            if slug.is_empty() {
+                continue;
+            }
+            let mut targets = Vec::new();
+            if !ep.target_url.trim().is_empty() {
+                targets.push(ep.target_url.trim().to_owned());
+            }
+            for ft in ep.fanout_target_urls {
+                if !ft.trim().is_empty() {
+                    targets.push(ft.trim().to_owned());
+                }
+            }
+            let provider = Provider::parse(&ep.ingress_provider).unwrap_or(Provider::Generic);
+            policies.insert(
+                slug.clone(),
+                RoutePolicy {
+                    slug,
+                    tenant_id: ep.tenant_id.trim().to_owned(),
+                    direction: if ep.direction.trim().is_empty() {
+                        "inbound".to_owned()
+                    } else {
+                        ep.direction.trim().to_ascii_lowercase()
+                    },
+                    targets,
+                    provider,
+                    secret: ep.ingress_hmac_secret.trim().to_owned(),
+                    outbound_secret: ep.outbound_signing_secret.trim().to_owned(),
+                    dedupe_window_sec: ep.ingress_dedupe_window_sec,
+                    filter_rules: ep.delivery_filter_rules,
+                    transform_rules: ep.delivery_transform_rules,
+                    custom_headers: ep.custom_headers,
+                    rate_limit_per_sec: ep.rate_limit_per_sec,
+                    rate_limit_burst: ep.rate_limit_burst,
+                    delivery_rate_per_sec: ep.delivery_rate_per_sec,
+                    max_in_flight: ep.max_in_flight,
+                    auto_disable_after: ep.auto_disable_after,
+                    retry_strategy: if ep.retry_strategy.trim().is_empty() {
+                        "exponential".to_owned()
+                    } else {
+                        ep.retry_strategy.trim().to_ascii_lowercase()
+                    },
+                    retry_base_delay_ms: if ep.retry_base_delay_ms > 0 {
+                        ep.retry_base_delay_ms
+                    } else {
+                        1000
+                    },
+                    cb_threshold: if ep.circuit_breaker_threshold > 0 {
+                        ep.circuit_breaker_threshold
+                    } else {
+                        5
+                    },
+                    cb_cooldown_sec: if ep.circuit_breaker_cooldown_sec > 0 {
+                        ep.circuit_breaker_cooldown_sec
+                    } else {
+                        30
+                    },
+                    max_retries: self.cfg.max_retries,
+                    timeout_ms: ep.delivery_timeout_ms,
+                    active: ep.is_active.unwrap_or(true),
+                },
+            );
+        }
+        let mut next_cfg = self.cfg.clone();
+        next_cfg.route_policies = policies;
+        let compiled = compile_routes(
+            &next_cfg,
+            &self.default_verifier,
+            &self.default_signer,
+            &self.default_filter,
+        );
+        *self.routes.write().unwrap() = Arc::new(compiled);
+        self.cluster_routes_rev.store(rev, Ordering::Relaxed);
+    }
+
+    fn enqueue_cluster_envelope_locally(&self, stream_id: String, env: ClusterEventEnvelope) {
+        let routes = self.routes.read().unwrap().clone();
+        let p = self.resolve_delivery_params(&routes, &env.slug);
+        let targets = if !p.targets.is_empty() {
+            p.targets
+        } else {
+            env.targets.clone()
+        };
+        if targets.is_empty() {
+            if let Some(ref coord) = self.cluster {
+                let _ = coord.ack(&stream_id);
+            }
+            return;
+        }
+        let mut hdrs = BTreeMap::new();
+        for (k, v) in env.headers {
+            hdrs.insert(k, vec![v]);
+        }
+        let ev = CapturedEvent {
+            id: env.event_id.clone(),
+            method: "POST".into(),
+            path: format!("/i/{}", env.slug),
+            slug: env.slug,
+            tenant_id: env.tenant_id,
+            event_type: env.event_type,
+            direction: env.direction,
+            traceparent: env.traceparent,
+            headers: hdrs,
+            payload_bytes: env.payload.len(),
+            payload: env.payload,
+            verified: true,
+            verify_reason: "cluster_stream".into(),
+            verify_details: format!("Consumed from HA cluster node {}", env.origin_node),
+            filtered: false,
+            filter_reason: String::new(),
+            delivery_state: "PENDING".into(),
+            received_at: Utc::now().to_rfc3339(),
+            attempts: Vec::new(),
+        };
+        if !self.cfg.disable_history {
+            self.history.write().unwrap().push(ev.clone());
+        }
+        self.jobs.push(DeliveryJob {
+            event_id: env.event_id,
+            ev,
+            targets,
+            signer: p.signer,
+            transform: p.transform,
+            provider: p.provider,
+            custom_headers: p.custom_headers,
+            breaker: p.breaker,
+            pacer: p.pacer,
+            concurrency: p.concurrency,
+            auto_disabled: p.auto_disabled,
+            consecutive_dlq: p.consecutive_dlq,
+            auto_disable_after: p.auto_disable_after,
+            retry_strategy: p.retry_strategy,
+            retry_base_delay_ms: p.retry_base_delay_ms,
+            max_retries: p.max_retries,
+            timeout_ms: p.timeout_ms,
+            is_replay: env.is_replay,
+            cluster_stream_id: Some(stream_id),
+        });
     }
 
     pub fn wal_stats(&self) -> Option<WalStats> {
@@ -765,10 +1183,19 @@ impl Gateway {
         );
         *self.routes.write().unwrap() = Arc::new(new_map);
         self.config_reloads.fetch_add(1, Ordering::Relaxed);
+        self.sync_routes_to_cluster();
         Ok(count)
     }
 
     pub fn close(&self) {
+        self.cluster_stop.store(true, Ordering::SeqCst);
+        if let Some(ref coord) = self.cluster {
+            coord.unregister_node();
+        }
+        let c_handles: Vec<JoinHandle<()>> = self.cluster_threads.lock().unwrap().drain(..).collect();
+        for h in c_handles {
+            let _ = h.join();
+        }
         self.jobs.close();
         let handles: Vec<JoinHandle<()>> = self.workers.lock().unwrap().drain(..).collect();
         for h in handles {
@@ -958,6 +1385,21 @@ impl Gateway {
                         );
                         resps[i].set_inline(202, resp_body.as_bytes());
                         continue;
+                    }
+                    if let Some(ref coord) = self.cluster {
+                        let global_key = format!("{slug}:{dk}");
+                        let provisional_id = fast_random_hex(12);
+                        if let Ok(Some(existing_id)) =
+                            coord.check_or_record_dedupe(&global_key, &provisional_id, dedupe_sec)
+                        {
+                            self.dedupe.record(slug, &dk, &existing_id, now_unix);
+                            self.webhooks_deduplicated.fetch_add(1, Ordering::Relaxed);
+                            let resp_body = format!(
+                                r#"{{"delivery_id":"{existing_id}","deduplicated":true}}"#
+                            );
+                            resps[i].set_inline(202, resp_body.as_bytes());
+                            continue;
+                        }
                     }
                     dedupe_key = Some(dk);
                 }
@@ -1274,6 +1716,32 @@ impl Gateway {
 
         let p = self.resolve_delivery_params(routes, &slug);
         if !p.targets.is_empty() {
+            if let Some(ref coord) = self.cluster {
+                let mut flat_hdrs = BTreeMap::new();
+                for (k, vals) in &ev.headers {
+                    if let Some(first) = vals.first() {
+                        flat_hdrs.insert(k.clone(), first.clone());
+                    }
+                }
+                let env = ClusterEventEnvelope {
+                    event_id: ev_id.clone(),
+                    slug: ev.slug.clone(),
+                    tenant_id: ev.tenant_id.clone(),
+                    direction: ev.direction.clone(),
+                    provider: p.provider.as_str().to_owned(),
+                    event_type: ev.event_type.clone(),
+                    traceparent: ev.traceparent.clone(),
+                    headers: flat_hdrs,
+                    payload: ev.payload.clone(),
+                    targets: p.targets.clone(),
+                    is_replay: false,
+                    origin_node: coord.config().node_id.clone(),
+                };
+                if coord.enqueue_event(&env).is_ok() {
+                    self.cluster_enqueued.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
             self.jobs.push(DeliveryJob {
                 event_id: ev_id,
                 ev,
@@ -1293,6 +1761,7 @@ impl Gateway {
                 max_retries: p.max_retries,
                 timeout_ms: p.timeout_ms,
                 is_replay: false,
+                cluster_stream_id: None,
             });
         }
     }
@@ -1471,6 +1940,114 @@ impl Gateway {
                 let _ = w.append_key(&job.event_id, RecordType::Delivered, marker.as_bytes());
             }
         }
+        if let Some(ref sid) = job.cluster_stream_id {
+            if let Some(ref coord) = self.cluster {
+                let _ = coord.ack(sid);
+            }
+        }
+    }
+
+    fn execute_signed_http_sink(
+        &self,
+        delivery_id: String,
+        target_url: &str,
+        label: &str,
+        signed: SignedHttpSinkRequest,
+        allow_local: bool,
+        timeout: Duration,
+        is_replay: bool,
+    ) -> (Attempt, Option<u64>) {
+        if let Err(err) = validate_outbound_url(&signed.url, allow_local) {
+            return (
+                Attempt {
+                    id: delivery_id,
+                    target_url: target_url.to_owned(),
+                    status: "FAILED".into(),
+                    status_code: 0,
+                    latency_ms: 0,
+                    response_body: String::new(),
+                    error: err,
+                    is_replay,
+                    at: Utc::now().to_rfc3339(),
+                },
+                None,
+            );
+        }
+        let t0 = Instant::now();
+        let mut r = self.agent.post(&signed.url).timeout(timeout);
+        for (k, v) in &signed.headers {
+            if !k.eq_ignore_ascii_case("host") {
+                r = r.set(k, v);
+            }
+        }
+        match r.send_bytes(&signed.body) {
+            Ok(resp) => {
+                let code = resp.status();
+                let body: String = resp
+                    .into_string()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(1024)
+                    .collect();
+                (
+                    Attempt {
+                        id: delivery_id,
+                        target_url: target_url.to_owned(),
+                        status: if (200..300).contains(&code) {
+                            "SUCCESS".into()
+                        } else {
+                            "FAILED".into()
+                        },
+                        status_code: code,
+                        latency_ms: t0.elapsed().as_millis() as u64,
+                        response_body: body,
+                        error: String::new(),
+                        is_replay,
+                        at: Utc::now().to_rfc3339(),
+                    },
+                    None,
+                )
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let retry_after = resp
+                    .header("retry-after")
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                let body: String = resp
+                    .into_string()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(1024)
+                    .collect();
+                (
+                    Attempt {
+                        id: delivery_id,
+                        target_url: target_url.to_owned(),
+                        status: "FAILED".into(),
+                        status_code: code,
+                        latency_ms: t0.elapsed().as_millis() as u64,
+                        response_body: body,
+                        error: format!("{label} HTTP {code}"),
+                        is_replay,
+                        at: Utc::now().to_rfc3339(),
+                    },
+                    retry_after,
+                )
+            }
+            Err(e) => (
+                Attempt {
+                    id: delivery_id,
+                    target_url: target_url.to_owned(),
+                    status: "FAILED".into(),
+                    status_code: 0,
+                    latency_ms: t0.elapsed().as_millis() as u64,
+                    response_body: String::new(),
+                    error: e.to_string(),
+                    is_replay,
+                    at: Utc::now().to_rfc3339(),
+                },
+                None,
+            ),
+        }
     }
 
     fn record_attempt(&self, event_id: &str, attempt: Attempt) {
@@ -1509,6 +2086,7 @@ impl Gateway {
         let delivery_id = fast_random_hex(12);
         let allow_local = !self.cfg.strict_ssrf;
         let sink_kind = SinkKind::classify(target_url);
+        self.sink_counters.inc(sink_kind);
         let span_start_ns = now_unix_nanos();
         let trace_ctx = TraceContext::from_traceparent_or_new(&ev.traceparent).child_span();
 
@@ -1639,6 +2217,202 @@ impl Gateway {
                             status: "FAILED".into(),
                             status_code: 0,
                             latency_ms: t0.elapsed().as_millis() as u64,
+                            response_body: String::new(),
+                            error: e,
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                }
+            }
+            SinkKind::Kafka => {
+                let t0 = Instant::now();
+                match deliver_kafka(
+                    target_url,
+                    &ev.id,
+                    &ev.slug,
+                    &outbound_payload,
+                    allow_local,
+                    sink_timeout,
+                ) {
+                    Ok(info) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "SUCCESS".into(),
+                            status_code: 200,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            response_body: info,
+                            error: String::new(),
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                    Err(e) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            response_body: String::new(),
+                            error: e,
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                }
+            }
+            SinkKind::RabbitMq => {
+                let t0 = Instant::now();
+                match deliver_rabbitmq(
+                    target_url,
+                    &ev.id,
+                    &ev.slug,
+                    &outbound_payload,
+                    allow_local,
+                    sink_timeout,
+                ) {
+                    Ok(info) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "SUCCESS".into(),
+                            status_code: 200,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            response_body: info,
+                            error: String::new(),
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                    Err(e) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            response_body: String::new(),
+                            error: e,
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                }
+            }
+            SinkKind::AwsEventBridge => {
+                let ak = std::env::var("AWS_ACCESS_KEY_ID").unwrap_or_default();
+                let sk = std::env::var("AWS_SECRET_ACCESS_KEY").unwrap_or_default();
+                let st = std::env::var("AWS_SESSION_TOKEN").ok();
+                match build_signed_eventbridge_request(
+                    target_url,
+                    &ev.slug,
+                    event_type,
+                    &outbound_payload,
+                    &ak,
+                    &sk,
+                    st.as_deref(),
+                    now_unix_secs(),
+                ) {
+                    Ok(signed) => self.execute_signed_http_sink(
+                        delivery_id,
+                        target_url,
+                        "EventBridge",
+                        signed,
+                        allow_local,
+                        sink_timeout,
+                        is_replay,
+                    ),
+                    Err(e) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: 0,
+                            response_body: String::new(),
+                            error: e,
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                }
+            }
+            SinkKind::GcpPubSub => {
+                let tok = std::env::var("GCP_PUBSUB_TOKEN")
+                    .or_else(|_| std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN"))
+                    .ok();
+                match build_gcp_pubsub_request(
+                    target_url,
+                    &ev.id,
+                    &ev.slug,
+                    event_type,
+                    &trace_ctx.to_traceparent(),
+                    &outbound_payload,
+                    tok.as_deref(),
+                ) {
+                    Ok(signed) => self.execute_signed_http_sink(
+                        delivery_id,
+                        target_url,
+                        "GCP Pub/Sub",
+                        signed,
+                        allow_local,
+                        sink_timeout,
+                        is_replay,
+                    ),
+                    Err(e) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: 0,
+                            response_body: String::new(),
+                            error: e,
+                            is_replay,
+                            at: Utc::now().to_rfc3339(),
+                        },
+                        None,
+                    ),
+                }
+            }
+            SinkKind::AzureServiceBus => {
+                let kn = std::env::var("AZURE_SERVICEBUS_KEY_NAME").ok();
+                let kv = std::env::var("AZURE_SERVICEBUS_KEY").ok();
+                let tok = std::env::var("AZURE_SERVICEBUS_TOKEN").ok();
+                match build_azure_servicebus_request(
+                    target_url,
+                    &ev.id,
+                    event_type,
+                    &outbound_payload,
+                    kn.as_deref(),
+                    kv.as_deref(),
+                    tok.as_deref(),
+                    now_unix_secs(),
+                ) {
+                    Ok(signed) => self.execute_signed_http_sink(
+                        delivery_id,
+                        target_url,
+                        "Azure Service Bus",
+                        signed,
+                        allow_local,
+                        sink_timeout,
+                        is_replay,
+                    ),
+                    Err(e) => (
+                        Attempt {
+                            id: delivery_id,
+                            target_url: target_url.to_owned(),
+                            status: "FAILED".into(),
+                            status_code: 0,
+                            latency_ms: 0,
                             response_body: String::new(),
                             error: e,
                             is_replay,
@@ -2179,6 +2953,37 @@ impl Gateway {
             s.push_str(&format!("hookguard_standalone_wal_last_fsync_micros {}\n", st.last_fsync_micros));
             s.push_str(&format!("hookguard_standalone_wal_shards {}\n", st.shards));
         }
+        s.push_str("# HELP hookguard_standalone_sink_deliveries_total Total delivery attempts by destination sink type.\n");
+        s.push_str("# TYPE hookguard_standalone_sink_deliveries_total counter\n");
+        for (sink_name, val) in self.sink_counters.snapshot() {
+            s.push_str(&format!(
+                "hookguard_standalone_sink_deliveries_total{{sink=\"{sink_name}\"}} {val}\n"
+            ));
+        }
+        s.push_str(&format!(
+            "hookguard_standalone_mtls_enabled {}\n",
+            if self.transport_summary.mtls_enabled { 1 } else { 0 }
+        ));
+        s.push_str(&format!(
+            "hookguard_standalone_custom_ca_certs {}\n",
+            self.transport_summary.custom_ca_certs
+        ));
+        s.push_str(&format!(
+            "hookguard_cluster_enabled {}\n",
+            if self.cluster.is_some() { 1 } else { 0 }
+        ));
+        s.push_str(&format!(
+            "hookguard_cluster_enqueued_total {}\n",
+            self.cluster_enqueued.load(Ordering::Relaxed)
+        ));
+        s.push_str(&format!(
+            "hookguard_cluster_consumed_total {}\n",
+            self.cluster_consumed.load(Ordering::Relaxed)
+        ));
+        s.push_str(&format!(
+            "hookguard_cluster_xautoclaim_total {}\n",
+            self.cluster_xautoclaim_recovered.load(Ordering::Relaxed)
+        ));
         s
     }
 
@@ -2209,6 +3014,30 @@ impl Gateway {
                     self.render_metrics().into_bytes(),
                 );
             }
+            ("GET", "/api/cluster/nodes") => {
+                let body = if let Some(ref coord) = self.cluster {
+                    let nodes = coord.list_nodes(now_unix_secs(), 45).unwrap_or_default();
+                    json!({
+                        "enabled": true,
+                        "node_id": coord.config().node_id,
+                        "role": coord.config().role.as_str(),
+                        "stream_key": coord.config().stream_key,
+                        "consumer_group": coord.config().consumer_group,
+                        "routes_rev": self.cluster_routes_rev.load(Ordering::Relaxed),
+                        "enqueued": self.cluster_enqueued.load(Ordering::Relaxed),
+                        "consumed": self.cluster_consumed.load(Ordering::Relaxed),
+                        "xautoclaim_recovered": self.cluster_xautoclaim_recovered.load(Ordering::Relaxed),
+                        "nodes": nodes,
+                    })
+                } else {
+                    json!({
+                        "enabled": false,
+                        "mode": "standalone",
+                        "nodes": [self.build_node_heartbeat()],
+                    })
+                };
+                resp.set_dynamic(200, "application/json", serde_json::to_vec(&body).unwrap());
+            }
             ("GET", "/api/config") => {
                 let body = json!({
                     "ingress_port": self.cfg.ingress_port,
@@ -2222,6 +3051,17 @@ impl Gateway {
                     "wal_stats": self.wal_stats(),
                     "strict_ssrf": self.cfg.strict_ssrf,
                     "otlp_enabled": self.tracer.is_some(),
+                    "mtls_enabled": self.transport_summary.mtls_enabled,
+                    "custom_ca_certs": self.transport_summary.custom_ca_certs,
+                    "outbound_proxy_enabled": self.transport_summary.proxy_enabled,
+                    "cluster_enabled": self.cluster.is_some(),
+                    "cluster_node_id": self.cluster_node_id().unwrap_or("standalone"),
+                    "cluster_role": self.cluster.as_ref().map(|c| c.config().role.as_str()).unwrap_or("standalone"),
+                    "supported_sinks": [
+                        "http", "kafka", "rabbitmq", "aws_sqs", "aws_eventbridge",
+                        "gcp_pubsub", "azure_servicebus", "redis_stream", "nats",
+                        "file_ndjson", "slack", "discord"
+                    ],
                     "portal_enabled": true,
                     "bidirectional_waas": true,
                     "hot_reload_ready": self.cfg.config_path.is_some(),
@@ -2838,6 +3678,7 @@ impl Gateway {
                     next.insert(slug.clone(), compiled_rt);
                     *guard = Arc::new(next);
                 }
+                self.sync_routes_to_cluster();
                 let out = json!({
                     "slug": slug,
                     "tenant_id": claims.tenant_id,
@@ -2871,6 +3712,8 @@ impl Gateway {
                 }
                 let active = rt.policy.active;
                 *guard = Arc::new(next);
+                drop(guard);
+                self.sync_routes_to_cluster();
                 let out = json!({"slug": slug, "active": active, "auto_disabled": false});
                 resp.set_dynamic(200, "application/json", serde_json::to_vec(&out).unwrap());
             }
@@ -2894,6 +3737,8 @@ impl Gateway {
                 rt.policy.outbound_secret = new_secret.clone();
                 rt.outbound_signer = OutboundSigner::new(&new_secret);
                 *guard = Arc::new(next);
+                drop(guard);
+                self.sync_routes_to_cluster();
                 let out = json!({"slug": slug, "outbound_signing_secret": new_secret});
                 resp.set_dynamic(200, "application/json", serde_json::to_vec(&out).unwrap());
             }
@@ -2960,6 +3805,8 @@ impl Gateway {
                     Some(rt) if rt.policy.tenant_id == claims.tenant_id => {
                         next.remove(slug);
                         *guard = Arc::new(next);
+                        drop(guard);
+                        self.sync_routes_to_cluster();
                         let out = json!({"deleted": slug});
                         resp.set_dynamic(200, "application/json", serde_json::to_vec(&out).unwrap());
                     }

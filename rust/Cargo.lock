@@ -185,7 +185,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hookguard-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64",
  "chrono",
@@ -195,15 +195,18 @@ dependencies = [
  "hookguard-core",
  "hookguard-edge",
  "libc",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "subtle",
  "ureq",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
 name = "hookguard-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64",
  "chrono",
@@ -219,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "hookguard-edge"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "hookguard-core",
  "memchr",

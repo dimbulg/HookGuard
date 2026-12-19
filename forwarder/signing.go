@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -145,10 +147,35 @@ func signStandardWebhook(secret string, webhookID string, timestampUnix int64, p
 	return signStandardWebhookFast(secret, webhookID, tsStr, payload)
 }
 
+// ensureW3CTraceparent preserves an existing valid W3C traceparent header
+// (generating a fresh child span ID) or creates a new 00-<trace>-<span>-01 trace.
+func ensureW3CTraceparent(req *http.Request) {
+	if req == nil {
+		return
+	}
+	existing := strings.TrimSpace(req.Header.Get("Traceparent"))
+	var spanBytes [8]byte
+	_, _ = rand.Read(spanBytes[:])
+	spanHex := hex.EncodeToString(spanBytes[:])
+
+	if parts := strings.Split(existing, "-"); len(parts) == 4 && len(parts[1]) == 32 && len(parts[2]) == 16 {
+		flags := parts[3]
+		if len(flags) != 2 {
+			flags = "01"
+		}
+		req.Header["Traceparent"] = []string{"00-" + strings.ToLower(parts[1]) + "-" + spanHex + "-" + strings.ToLower(flags)}
+		return
+	}
+	var traceBytes [16]byte
+	_, _ = rand.Read(traceBytes[:])
+	req.Header["Traceparent"] = []string{"00-" + hex.EncodeToString(traceBytes[:]) + "-" + spanHex + "-01"}
+}
+
 // applyOutboundSigningHeaders attaches Standard Webhooks v1.0 headers
-// (webhook-id, webhook-timestamp, webhook-signature) and X-HookGuard-Signature-256
-// onto outbound requests when an endpoint signing secret is configured.
+// (webhook-id, webhook-timestamp, webhook-signature), W3C traceparent,
+// and X-HookGuard-Signature-256 onto outbound requests.
 func applyOutboundSigningHeaders(req *http.Request, deliveryID string, eventID string, payload []byte, secret string, now time.Time) {
+	ensureW3CTraceparent(req)
 	if trimmedEventID := trimASCIISpaceFwd(eventID); trimmedEventID != "" {
 		req.Header["X-Hookguard-Event"] = []string{trimmedEventID}
 	}

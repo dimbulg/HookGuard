@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" role="img" aria-label="HookGuard v0.8.0 Zero-GC Rust Live Benchmark, SIGKILL Chaos Proof & Active-Active HA Terminal Demo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#050811"/>
+      <stop offset="100%" stop-color="#0b1120"/>
+    </linearGradient>
+    <linearGradient id="limeGlow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#a3e635"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <style>
+      .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif; font-size: 12px; font-weight: 600; fill: #94a3b8; }
+      .dim { fill: #64748b; }
+      .fg { fill: #e2e8f0; }
+      .lime { fill: #a3e635; font-weight: 700; }
+      .green { fill: #34d399; font-weight: 700; }
+      .cyan { fill: #38bdf8; }
+      .amber { fill: #fbbf24; }
+      .purple { fill: #a78bfa; }
+      .l1 { opacity: 0; animation: fadeIn 0.35s ease forwards 0.2s; }
+      .l2 { opacity: 0; animation: fadeIn 0.35s ease forwards 0.7s; }
+      .l3 { opacity: 0; animation: fadeIn 0.35s ease forwards 1.2s; }
+      .l4 { opacity: 0; animation: fadeIn 0.35s ease forwards 1.7s; }
+      .l5 { opacity: 0; animation: fadeIn 0.35s ease forwards 2.2s; }
+      .l6 { opacity: 0; animation: fadeIn 0.35s ease forwards 2.8s; }
+      .l7 { opacity: 0; animation: fadeIn 0.35s ease forwards 3.4s; }
+      .l8 { opacity: 0; animation: fadeIn 0.35s ease forwards 4.0s; }
+      .l9 { opacity: 0; animation: fadeIn 0.35s ease forwards 4.6s; }
+      .cursor { animation: blink 1s step-end infinite; }
+      .bar1 { animation: grow1 1.2s ease-out forwards 1.2s; transform-origin: left center; }
+      .bar2 { animation: grow2 1.2s ease-out forwards 1.6s; transform-origin: left center; }
+      @keyframes fadeIn { to { opacity: 1; } }
+      @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+      @keyframes grow1 { from { width: 0px; } to { width: 320px; } }
+      @keyframes grow2 { from { width: 0px; } to { width: 210px; } }
+    </style>
+  </defs>
+
+  <!-- Outer Window -->
+  <rect x="2" y="2" width="916" height="426" rx="14" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Window Top Bar -->
+  <path d="M 2 16 Q 2 2 16 2 L 904 2 Q 918 2 918 16 L 918 38 L 2 38 Z" fill="#0f172a"/>
+  <line x1="2" y1="38" x2="918" y2="38" stroke="#1e293b" stroke-width="1"/>
+  <circle cx="24" cy="20" r="6" fill="#ef4444"/>
+  <circle cx="44" cy="20" r="6" fill="#f59e0b"/>
+  <circle cx="64" cy="20" r="6" fill="#10b981"/>
+  <text x="460" y="24" text-anchor="middle" class="title">hookguard v0.8.0 · Zero-GC Rust Bidirectional Webhook OS (~3 MB · MIT · Zero Paywalls)</text>
+
+  <!-- Terminal Content -->
+  <g class="mono l1">
+    <text x="24" y="68"><tspan class="lime">$</tspan><tspan class="fg"> curl -fsSL https://raw.githubusercontent.com/dimbulg/HookGuard/main/scripts/install.sh | sh</tspan></text>
+    <text x="24" y="88"><tspan class="green">✓ Installed hookguard v0.8.0 (rust-zero-gc · ~3 MB · SHA-256 verified)</tspan></text>
+  </g>
+
+  <g class="mono l2">
+    <text x="24" y="118"><tspan class="lime">$</tspan><tspan class="fg"> hookguard bench &amp;&amp; hookguard bench --chaos</tspan></text>
+  </g>
+
+  <g class="mono l3">
+    <text x="24" y="144"><tspan class="cyan">Verified Edge (P=64, Stripe ring HMAC-SHA256)</tspan><tspan class="dim"> .... </tspan><tspan class="lime">3,701,021 req/s</tspan><tspan class="fg"> (1.80 GB/s · 0 err)</tspan></text>
+    <rect x="24" y="152" width="0" height="5" rx="2.5" fill="url(#limeGlow)" class="bar1"/>
+  </g>
+
+  <g class="mono l4">
+    <text x="24" y="178"><tspan class="cyan">AES-256-GCM CRC32C WAL (strict fsync)</tspan><tspan class="dim"> ............ </tspan><tspan class="lime">1,364,391 req/s</tspan><tspan class="fg"> (599K F_FULLFSYNC)</tspan></text>
+    <rect x="24" y="186" width="0" height="5" rx="2.5" fill="#10b981" class="bar2"/>
+  </g>
+
+  <g class="mono l5">
+    <text x="24" y="212"><tspan class="cyan">Keep-Alive P=1 Zero-GC Tail Latency</tspan><tspan class="dim"> .............. </tspan><tspan class="green">p99 = 0.59 ms · max = 0.98 ms</tspan></text>
+  </g>
+
+  <g class="mono l6">
+    <text x="24" y="242"><tspan class="amber">⚡ CHAOS PROOF (Live SIGKILL / kill -9 mid-flight):</tspan></text>
+    <text x="24" y="262"><tspan class="fg">   Accepted (202): 200/200  ·  Killed PID mid-flight  ·  </tspan><tspan class="green">Recovered: 200/200 in 55ms · Lost: 0 ✓</tspan></text>
+  </g>
+
+  <g class="mono l7">
+    <text x="24" y="294"><tspan class="lime">$</tspan><tspan class="fg"> hookguard serve --cluster-redis redis://redis:6379 --mtls-cert client.pem --mtls-key key.pem</tspan></text>
+  </g>
+
+  <g class="mono l8">
+    <text x="24" y="320"><tspan class="purple">  HA Cluster   </tspan><tspan class="fg">: Active-Active Redis Streams (XREADGROUP + XAUTOCLAIM dead-pod failover)</tspan></text>
+    <text x="24" y="340"><tspan class="purple">  Bidirectional</tspan><tspan class="fg">: 16 Inbound Providers + Outbound WaaS (/o/publish) + Embeddable /portal</tspan></text>
+    <text x="24" y="360"><tspan class="purple">  12 Event Sinks</tspan><tspan class="fg">: HTTP · Kafka · RabbitMQ · SQS · EventBridge · Pub/Sub · Azure SB · Redis · NATS</tspan></text>
+  </g>
+
+  <g class="mono l9">
+    <rect x="24" y="380" width="872" height="30" rx="6" fill="#0f172a" stroke="#1e293b"/>
+    <text x="38" y="399"><tspan class="lime">READY</tspan><tspan class="dim"> │ </tspan><tspan class="fg">Ingress :8080  ·  Portal &amp; UI :4040  ·  OTLP Tracing  ·  mTLS Active  ·  MIT $0 Forever</tspan><tspan class="lime cursor"> ▊</tspan></text>
+  </g>
+</svg>

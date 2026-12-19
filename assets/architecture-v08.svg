@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 390" width="980" height="390" role="img" aria-label="HookGuard v0.8.0 Bidirectional Webhook OS and Active-Active HA Cluster Architecture">
+  <defs>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090e1a"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a3e635"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <style>
+      .h { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif; font-weight: 700; fill: #f8fafc; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif; font-size: 11px; fill: #94a3b8; }
+      .mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; fill: #cbd5e1; }
+      .badge { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="980" height="390" rx="16" fill="#060911" stroke="#1e293b" stroke-width="2"/>
+  <text x="490" y="30" text-anchor="middle" class="h" font-size="16">HookGuard v0.8.0 — Bidirectional Zero-GC Rust Webhook OS &amp; Active-Active HA Architecture</text>
+
+  <!-- Left Column: Producers -->
+  <rect x="22" y="52" width="215" height="145" rx="10" fill="url(#cardBg)" stroke="#334155"/>
+  <text x="36" y="74" class="h" font-size="12">INBOUND PRODUCERS (16)</text>
+  <text x="36" y="94" class="mono">Stripe · GitHub · Shopify</text>
+  <text x="36" y="111" class="mono">Discord Ed25519 · Slack</text>
+  <text x="36" y="128" class="mono">Vercel · Twilio · Telegram</text>
+  <text x="36" y="145" class="mono">Bitbucket · Linear · Paddle</text>
+  <text x="36" y="162" class="mono">Standard Webhooks · Twitch</text>
+  <text x="36" y="182" class="badge" fill="#a3e635">POST /i/{slug}</text>
+
+  <rect x="22" y="214" width="215" height="150" rx="10" fill="url(#cardBg)" stroke="#334155"/>
+  <text x="36" y="236" class="h" font-size="12">YOUR SAAS BACKEND</text>
+  <text x="36" y="256" class="mono">SDKs: Rust · Go · TS · Py</text>
+  <text x="36" y="274" class="mono">MCP Server (15 AI tools)</text>
+  <text x="36" y="294" class="badge" fill="#38bdf8">POST /o/publish (WaaS)</text>
+  <text x="36" y="314" class="badge" fill="#a78bfa">POST /api/portal-sessions</text>
+  <text x="36" y="334" class="sub">White-label &lt;iframe&gt; /portal</text>
+  <text x="36" y="350" class="sub">Self-service tenant endpoints</text>
+
+  <!-- Center Column: Zero-GC Rust HA Cluster -->
+  <rect x="275" y="52" width="410" height="312" rx="12" fill="#0b1222" stroke="#a3e635" stroke-width="1.8"/>
+  <text x="480" y="76" text-anchor="middle" class="h" font-size="13" fill="#a3e635">ZERO-GC RUST ENGINE (1 Binary · or N-Node HA Cluster)</text>
+
+  <!-- Pod boxes -->
+  <rect x="292" y="90" width="180" height="108" rx="8" fill="#0f172a" stroke="#1e293b"/>
+  <text x="304" y="110" class="h" font-size="11">Node A (mio + SO_REUSEPORT)</text>
+  <text x="304" y="128" class="mono">• ring HW crypto (3.7M/s)</text>
+  <text x="304" y="144" class="mono">• AES-GCM CRC32C WAL</text>
+  <text x="304" y="160" class="mono">• 11-op Filter + Transform</text>
+  <text x="304" y="176" class="mono">• 10ns SSRF + mTLS/CA</text>
+  <text x="304" y="191" class="badge" fill="#34d399">55ms SIGKILL recovery</text>
+
+  <rect x="488" y="90" width="180" height="108" rx="8" fill="#0f172a" stroke="#1e293b"/>
+  <text x="500" y="110" class="h" font-size="11">Node B..N (Active-Active)</text>
+  <text x="500" y="128" class="mono">• Consumer Group Workers</text>
+  <text x="500" y="144" class="mono">• Pacing &amp; Max-In-Flight</text>
+  <text x="500" y="160" class="mono">• Circuit Breaker + DLQ</text>
+  <text x="500" y="176" class="mono">• Poison Auto-Disable</text>
+  <text x="500" y="191" class="badge" fill="#38bdf8">Zero-Key SRE Diagnostics</text>
+
+  <!-- Shared HA Coordination Bus -->
+  <rect x="292" y="212" width="376" height="72" rx="8" fill="#131c31" stroke="#38bdf8" stroke-dasharray="4 3"/>
+  <text x="480" y="232" text-anchor="middle" class="h" font-size="11" fill="#38bdf8">ACTIVE-ACTIVE HA COORDINATION (--cluster-redis)</text>
+  <text x="306" y="250" class="mono">• Redis Streams XADD / XREADGROUP / XACK + XAUTOCLAIM failover</text>
+  <text x="306" y="268" class="mono">• Global SET NX EX Dedupe · Portal/Route Sync · Node Heartbeats</text>
+
+  <!-- Observability & Control Bar -->
+  <rect x="292" y="296" width="376" height="54" rx="8" fill="#0f172a" stroke="#1e293b"/>
+  <text x="306" y="316" class="badge" fill="#fbbf24">OBSERVABILITY &amp; OPS</text>
+  <text x="306" y="335" class="mono">W3C traceparent + OTLP/HTTP · Prometheus /metrics · Obsidian UI</text>
+
+  <!-- Right Column: 12 Event Sinks -->
+  <rect x="723" y="52" width="235" height="312" rx="10" fill="url(#cardBg)" stroke="#10b981" stroke-width="1.5"/>
+  <text x="738" y="76" class="h" font-size="12" fill="#34d399">12 NATIVE EVENT SINKS</text>
+  <text x="738" y="94" class="sub">Zero heavy SDK bloat · SSRF guarded</text>
+  <text x="738" y="118" class="mono">1. https:// (Std Webhooks + mTLS)</text>
+  <text x="738" y="138" class="mono">2. kafka:// (Produce v1 Wire)</text>
+  <text x="738" y="158" class="mono">3. amqp:// (RabbitMQ 0-9-1)</text>
+  <text x="738" y="178" class="mono">4. sqs+https:// (AWS SigV4)</text>
+  <text x="738" y="198" class="mono">5. eventbridge+https:// (SigV4)</text>
+  <text x="738" y="218" class="mono">6. pubsub+https:// (GCP Pub/Sub)</text>
+  <text x="738" y="238" class="mono">7. servicebus+https:// (Azure SAS)</text>
+  <text x="738" y="258" class="mono">8. redis:// (RESP2 Streams)</text>
+  <text x="738" y="278" class="mono">9. nats:// (Native PUB)</text>
+  <text x="738" y="298" class="mono">10. file:// (Atomic NDJSON)</text>
+  <text x="738" y="318" class="mono">11. slack:// (Block Kit)</text>
+  <text x="738" y="338" class="mono">12. discord:// (Embeds)</text>
+
+  <!-- Arrows -->
+  <line x1="237" y1="125" x2="271" y2="125" stroke="#a3e635" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="237" y1="286" x2="271" y2="286" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+  <line x1="685" y1="196" x2="719" y2="196" stroke="#a3e635" stroke-width="2" marker-end="url(#arrow)"/>
+</svg>

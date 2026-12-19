@@ -1,3 +1,4 @@
+pub mod cluster;
 pub mod crypto;
 pub mod filter;
 pub mod guard;

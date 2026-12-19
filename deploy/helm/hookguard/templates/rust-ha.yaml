@@ -1,0 +1,143 @@
+{{- if .Values.rustHaCluster.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "hookguard.fullname" . }}-rust-ha
+  labels:
+    {{- include "hookguard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rust-ha-gateway
+spec:
+  replicas: {{ .Values.rustHaCluster.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: rust-ha-gateway
+  template:
+    metadata:
+      labels:
+        {{- include "hookguard.labels" . | nindent 8 }}
+        app.kubernetes.io/component: rust-ha-gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.rustHaCluster.uiPort | quote }}
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: hookguard
+          image: "{{ .Values.image.registry }}/hookguard-standalone:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "serve"
+            - "--port"
+            - {{ .Values.rustHaCluster.ingressPort | quote }}
+            - "--ui-port"
+            - {{ .Values.rustHaCluster.uiPort | quote }}
+            - "--sync"
+            - {{ .Values.rustHaCluster.walSyncMode | quote }}
+            - "--workers"
+            - {{ .Values.rustHaCluster.workers | quote }}
+            - "--data"
+            - "/var/lib/hookguard/wal"
+          ports:
+            - name: ingress
+              containerPort: {{ .Values.rustHaCluster.ingressPort }}
+            - name: ui
+              containerPort: {{ .Values.rustHaCluster.uiPort }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.existingSecret }}
+          env:
+            - name: HOOKGUARD_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: HOOKGUARD_CLUSTER_MODE
+              value: {{ .Values.rustHaCluster.clusterMode | quote }}
+            - name: HOOKGUARD_CLUSTER_CLAIM_IDLE_MS
+              value: {{ .Values.rustHaCluster.claimIdleMs | quote }}
+            {{- if .Values.rustHaCluster.otlpEndpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.rustHaCluster.otlpEndpoint | quote }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: ingress
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: ingress
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.rustHaCluster.resources | nindent 12 }}
+          volumeMounts:
+            - name: wal-scratch
+              mountPath: /var/lib/hookguard/wal
+      volumes:
+        - name: wal-scratch
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hookguard.fullname" . }}-rust-ha
+  labels:
+    {{- include "hookguard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rust-ha-gateway
+spec:
+  type: ClusterIP
+  ports:
+    - name: ingress
+      port: {{ .Values.rustHaCluster.ingressPort }}
+      targetPort: ingress
+    - name: ui
+      port: {{ .Values.rustHaCluster.uiPort }}
+      targetPort: ui
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: rust-ha-gateway
+{{- if .Values.rustHaCluster.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "hookguard.fullname" . }}-rust-ha
+  labels:
+    {{- include "hookguard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rust-ha-gateway
+spec:
+  minAvailable: {{ .Values.rustHaCluster.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: rust-ha-gateway
+{{- end }}
+{{- if .Values.rustHaCluster.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "hookguard.fullname" . }}-rust-ha
+  labels:
+    {{- include "hookguard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rust-ha-gateway
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "hookguard.fullname" . }}-rust-ha
+  minReplicas: {{ .Values.rustHaCluster.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.rustHaCluster.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.rustHaCluster.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- end }}

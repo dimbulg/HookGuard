@@ -1,0 +1,23 @@
+[package]
+name = "hookguard-sdk"
+version = "0.8.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/dimbulg/HookGuard"
+homepage = "https://dimbulg.github.io/HookGuard/"
+readme = "README.md"
+description = "Official Rust SDK & hardware-accelerated Standard Webhooks v1 verifier for HookGuard"
+keywords = ["webhooks", "standard-webhooks", "hookguard", "hmac", "waas"]
+categories = ["web-programming::http-client", "cryptography"]
+
+[features]
+default = ["client"]
+client = ["dep:ureq"]
+
+[dependencies]
+base64 = "0.22"
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+subtle = "2.6"
+ureq = { version = "2.10", optional = true, default-features = false, features = ["tls", "json"] }

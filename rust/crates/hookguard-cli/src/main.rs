@@ -1,11 +1,13 @@
 mod bench;
 mod control_plane;
 mod gateway;
+mod tls;
 mod tunnel;
 
 use bench::{run_bench, BenchOptions};
 use control_plane::ApiClient;
 use gateway::{decode_wal_key, load_manifest_file, Gateway, GatewayConfig};
+use hookguard_core::cluster::ClusterRole;
 use hookguard_core::crypto::{sample_payload, sign_request, Provider, Verifier};
 use hookguard_core::now_unix_secs;
 use hookguard_core::wal::SyncMode;
@@ -20,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use tls::OutboundTransportConfig;
 use tunnel::PublicTunnel;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -78,11 +81,11 @@ Usage:
   hookguard <command> [flags]
 
 Single-Binary & Local Commands (zero Docker / Postgres / Redis required):
-  serve           Run Zero-GC single-binary production gateway (fastedge HTTP/1.1, AES-256-GCM CRC32C WAL,
-                  SIGKILL auto-redelivery, 11-op filter, edge transforms, SSRF guard, SIGHUP reload, UI & /metrics)
+  serve           Run Zero-GC single-binary or Active-Active HA cluster gateway (--cluster-redis, 16 providers,
+                  12 Event Sinks, Outbound WaaS, embeddable /portal, mTLS/CA/proxy, OTLP, AES-GCM WAL & /metrics)
   dev             Start local webhook gateway, Obsidian inspector UI & instant public HTTPS tunnel (--public)
   bench           Run Zero-GC TCP + crypto + strict fsync WAL benchmark & live SIGKILL chaos proof (--chaos)
-  trigger         Send a cryptographically signed webhook (12 providers incl. Stripe & Discord Ed25519)
+  trigger         Send a cryptographically signed webhook (16 providers incl. Stripe, Discord Ed25519, Vercel, Twilio)
   verify          Verify a webhook signature offline from stdin
 
 Control-Plane Commands (uses HOOKGUARD_URL & HOOKGUARD_API_KEY):
@@ -145,6 +148,28 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut publish_api_key = env::var("HOOKGUARD_PUBLISH_KEY").unwrap_or_default();
     let mut portal_secret = env::var("HOOKGUARD_PORTAL_SECRET").unwrap_or_default();
     let mut portal_admin_key = env::var("HOOKGUARD_PORTAL_ADMIN_KEY").unwrap_or_default();
+    let mut ca_cert_path = env::var("HOOKGUARD_CA_CERT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut mtls_cert_path = env::var("HOOKGUARD_MTLS_CERT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut mtls_key_path = env::var("HOOKGUARD_MTLS_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut outbound_proxy = env::var("HOOKGUARD_OUTBOUND_PROXY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut cluster_redis_url = env::var("HOOKGUARD_CLUSTER_REDIS").unwrap_or_default();
+    let mut cluster_mode_str = env::var("HOOKGUARD_CLUSTER_MODE").unwrap_or_else(|_| "all".into());
+    let mut cluster_node_id = env::var("HOOKGUARD_NODE_ID").unwrap_or_default();
+    let mut cluster_claim_idle_ms: u64 = env::var("HOOKGUARD_CLUSTER_CLAIM_IDLE_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30_000);
     let mut quiet = false;
     let mut workers = 64usize;
     let mut forward_urls: Vec<String> = Vec::new();
@@ -181,6 +206,18 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--publish-key" => publish_api_key = next(&mut i, "--publish-key")?,
             "--portal-secret" => portal_secret = next(&mut i, "--portal-secret")?,
             "--portal-admin-key" => portal_admin_key = next(&mut i, "--portal-admin-key")?,
+            "--ca-cert" => ca_cert_path = Some(PathBuf::from(next(&mut i, "--ca-cert")?)),
+            "--mtls-cert" => mtls_cert_path = Some(PathBuf::from(next(&mut i, "--mtls-cert")?)),
+            "--mtls-key" => mtls_key_path = Some(PathBuf::from(next(&mut i, "--mtls-key")?)),
+            "--outbound-proxy" => outbound_proxy = Some(next(&mut i, "--outbound-proxy")?),
+            "--cluster-redis" => cluster_redis_url = next(&mut i, "--cluster-redis")?,
+            "--cluster-mode" => cluster_mode_str = next(&mut i, "--cluster-mode")?,
+            "--node-id" => cluster_node_id = next(&mut i, "--node-id")?,
+            "--cluster-claim-idle-ms" => {
+                cluster_claim_idle_ms = next(&mut i, "--cluster-claim-idle-ms")?
+                    .parse()
+                    .map_err(|_| "invalid --cluster-claim-idle-ms")?;
+            }
             "--quiet" => quiet = true,
             "--workers" => workers = next(&mut i, "--workers")?.parse().map_err(|_| "invalid --workers")?,
             "--forward" => {
@@ -227,6 +264,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 
     let sync_mode = SyncMode::parse(&sync_str)?;
     let enc_key = decode_wal_key(&enc_key_raw)?;
+    let cluster_role = ClusterRole::parse(&cluster_mode_str)?;
     let provider =
         Provider::parse(&provider_str).ok_or_else(|| format!("unsupported provider {provider_str:?}"))?;
 
@@ -237,6 +275,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         strict_routes = true;
     }
 
+    let is_clustered = !cluster_redis_url.trim().is_empty();
     let cfg = GatewayConfig {
         ingress_port: port,
         ui_port,
@@ -262,11 +301,25 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         wal_sync_mode: sync_mode,
         wal_shards: shards,
         wal_encryption_key: enc_key,
+        transport: OutboundTransportConfig {
+            ca_cert_path,
+            mtls_cert_path,
+            mtls_key_path,
+            outbound_proxy,
+        },
+        cluster_redis_url: cluster_redis_url.clone(),
+        cluster_node_id,
+        cluster_role,
+        cluster_claim_idle_ms,
         worker_count: workers,
         ring_capacity: 500,
         disable_history: false,
         quiet,
-        mode_label: "rust-standalone-wal".into(),
+        mode_label: if is_clustered {
+            format!("rust-ha-cluster-{}", cluster_role.as_str())
+        } else {
+            "rust-standalone-wal".into()
+        },
     };
 
     let gw = Gateway::new(cfg)?;
@@ -326,6 +379,20 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
         }
         println!("  SSRF Guard    : {ssrf_label}");
+        let ts = gw.transport_summary();
+        if ts.mtls_enabled || ts.custom_ca_certs > 0 || ts.proxy_enabled {
+            println!(
+                "  Enterprise TLS: mTLS={}, custom_CAs={}, outbound_proxy={}",
+                ts.mtls_enabled, ts.custom_ca_certs, ts.proxy_enabled
+            );
+        }
+        if let Some(nid) = gw.cluster_node_id() {
+            println!(
+                "  HA Cluster    : Active-Active Redis Streams (node={nid}, role={}, XAUTOCLAIM={}ms)",
+                cluster_role.as_str(),
+                cluster_claim_idle_ms
+            );
+        }
         if let Some(ref cp) = config_path {
             println!(
                 "  GitOps Config : {} ({} endpoints, SIGHUP hot-reload enabled)",

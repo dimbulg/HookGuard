@@ -1,0 +1,66 @@
+name: Publish Package Registries (npm, PyPI, crates.io)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish-npm:
+    name: Publish TypeScript SDK & MCP Server to npm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Publish @hugart/hookguard-client & @hookguard/mcp-server
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "NPM_TOKEN secret not configured; skipping npm publish cleanly."
+            exit 0
+          fi
+          (cd sdk/typescript && npm ci && npm test && npm publish --access public)
+          (cd mcp && npm ci && npm test && npm publish --access public)
+
+  publish-pypi:
+    name: Publish Python SDK to PyPI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and publish hookguard-sdk to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -z "${TWINE_PASSWORD}" ]; then
+            echo "PYPI_API_TOKEN secret not configured; skipping PyPI publish cleanly."
+            exit 0
+          fi
+          python3 -m pip install --upgrade build twine
+          (cd sdk/python && python3 -m unittest discover -s tests -v && python3 -m build && twine upload --skip-existing dist/*)
+
+  publish-crates:
+    name: Publish Rust SDK to crates.io
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and publish hookguard-sdk
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret not configured; skipping crates.io publish cleanly."
+            exit 0
+          fi
+          (cd sdk/rust && cargo test && cargo publish)

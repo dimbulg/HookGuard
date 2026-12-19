@@ -66,4 +66,17 @@ func TestApplyOutboundSigningHeaders_UnsignedWhenSecretEmpty(t *testing.T) {
 	if got := req.Header.Get("X-HookGuard-Event"); got != "evt-1" {
 		t.Fatalf("expected X-HookGuard-Event=evt-1, got %q", got)
 	}
+	tp := req.Header.Get("Traceparent")
+	if !strings.HasPrefix(tp, "00-") || len(tp) != 55 {
+		t.Fatalf("expected generated W3C traceparent, got %q", tp)
+	}
+
+	// Preserves incoming trace ID while rotating span ID
+	req2 := httptest.NewRequest(http.MethodPost, "https://example.com/webhooks", nil)
+	req2.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	applyOutboundSigningHeaders(req2, "deliv-2", "evt-2", []byte(`{}`), "", time.Now())
+	tp2 := req2.Header.Get("Traceparent")
+	if !strings.HasPrefix(tp2, "00-4bf92f3577b34da6a3ce929d0e0e4736-") || tp2 == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" {
+		t.Fatalf("expected child span preserving trace ID, got %q", tp2)
+	}
 }

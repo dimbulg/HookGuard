@@ -145,6 +145,9 @@ jobs:
       - name: Test Rust workspace
         working-directory: rust
         run: cargo test --workspace
+      - name: Test Rust SDK (sdk/rust)
+        working-directory: sdk/rust
+        run: cargo test && cargo test --no-default-features
       - name: Build release hookguard binary
         working-directory: rust
         run: cargo build --release --bin hookguard && ls -lh target/release/hookguard

@@ -1,7 +1,7 @@
 class Hookguard < Formula
-  desc "Zero-GC Rust & Go bidirectional webhook gateway, WAL, embeddable portal & CLI"
+  desc "Zero-GC Rust & Go bidirectional webhook OS, HA cluster, 12 Event Sinks & embeddable portal"
   homepage "https://github.com/dimbulg/HookGuard"
-  version "0.7.0"
+  version "0.8.0"
   license "MIT"
 
   on_macos do

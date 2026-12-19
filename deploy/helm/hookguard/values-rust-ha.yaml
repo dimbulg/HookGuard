@@ -1,0 +1,39 @@
+# Turnkey 3-Node Active-Active Zero-GC Rust HA Cluster Profile
+# Usage:
+#   kubectl create secret generic hookguard-secrets \
+#     --from-literal=HOOKGUARD_CLUSTER_REDIS=redis://redis:6379 \
+#     --from-literal=HOOKGUARD_ENCRYPTION_KEY=$(openssl rand -hex 32) \
+#     --from-literal=HOOKGUARD_PUBLISH_KEY=$(openssl rand -hex 24) \
+#     --from-literal=HOOKGUARD_PORTAL_SECRET=$(openssl rand -hex 32) \
+#     --from-literal=HOOKGUARD_PORTAL_ADMIN_KEY=$(openssl rand -hex 24)
+#   helm upgrade --install hookguard ./deploy/helm/hookguard -f ./deploy/helm/hookguard/values-rust-ha.yaml
+
+rustHaCluster:
+  enabled: true
+  replicas: 3
+  clusterMode: "all"
+  claimIdleMs: "30000"
+  walSyncMode: "group-commit"
+  workers: "64"
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+# Scale down legacy Go/Next.js cluster deployments when running pure Rust HA mode
+ingressService:
+  replicas: 0
+  autoscaling:
+    enabled: false
+forwarder:
+  replicas: 0
+  autoscaling:
+    enabled: false
+management:
+  replicas: 0
+cron:
+  enabled: false

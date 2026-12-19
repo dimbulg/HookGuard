@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-19
+
+**Enterprise HA Cluster, 12 Native Event Sinks, mTLS, Official Rust SDK & IaC Release.** Closes every remaining production gap between single-node speed and multi-node enterprise operations — 100% MIT with zero paywalls.
+
+### Added
+
+- **Active-Active Multi-Node Zero-GC Rust HA Clustering (`hookguard-core/src/cluster.rs`, `--cluster-redis`, `--cluster-mode all|ingress|worker`, `--node-id`):**
+  - Native zero-dependency RESP2 Redis Streams HA coordinator supporting shared durable event streams (`XADD` + `XGROUP` + `XREADGROUP` + `XACK`), automatic dead-pod failover (`XAUTOCLAIM`), cluster-wide atomic deduplication (`SET ... NX EX`), live distributed Portal/Route table convergence across pods, node heartbeats (`GET /api/cluster/nodes`), graceful `SIGTERM` drain + unregister, and cluster Prometheus metrics.
+- **12 Native Multi-Destination Event Sinks (`hookguard-core/src/sinks.rs` — surpasses Hookdeck Outpost with zero heavy SDK bloat):**
+  - Added **Apache Kafka / Redpanda** (`kafka://`, native binary `ProduceRequest` v1 + IEEE CRC32), **RabbitMQ / AMQP 0-9-1** (`amqp://`, native handshake + PLAIN SASL + persistent `Basic.Publish`), **AWS EventBridge** (`eventbridge+https://`, hardware `ring` AWS SigV4 `PutEvents`), **Google Cloud Pub/Sub** (`pubsub+https://`, REST `:publish` + `traceparent` attributes), and **Azure Service Bus** (`servicebus+https://`, native `ring` HMAC-SHA256 `SharedAccessSignature`) alongside HTTP/HTTPS, AWS SQS, Redis Streams, NATS, NDJSON File, Slack, and Discord.
+- **Enterprise Outbound mTLS, Custom Root CA & Corporate Proxy (`hookguard-cli/src/tls.rs`):**
+  - Added `--ca-cert` (`HOOKGUARD_CA_CERT`), `--mtls-cert` (`HOOKGUARD_MTLS_CERT`), `--mtls-key` (`HOOKGUARD_MTLS_KEY`), and `--outbound-proxy` (`HOOKGUARD_OUTBOUND_PROXY`) powered by `rustls` + `ring` (zero OpenSSL dynamic dependency).
+- **Turnkey Kubernetes 3-Node Rust HA Helm Profile & Terraform / OpenTofu Modules:**
+  - Added `deploy/helm/hookguard/templates/rust-ha.yaml` + `values-rust-ha.yaml` (3-replica Active-Active HA, HPA, PodDisruptionBudget, Prometheus scrape) and official Terraform / OpenTofu modules (`deploy/terraform/hookguard-ha-k8s`, `deploy/terraform/hookguard-gitops`).
+- **Official Zero-Dependency Rust SDK (`sdk/rust/` — `hookguard-sdk`):**
+  - Hardware-accelerated `ring` Standard Webhooks v1 verification & signing (including key rotation) plus typed `HookGuardClient` for `/o/publish`, `/api/portal-sessions`, `/api/routes`, `/api/cluster/nodes`, and `/api/dlq/{id}/replay`.
+- **Go `forwarder/` W3C `traceparent` Parity, Automated Registry Publishing & Visual Docs:**
+  - Added automatic W3C `traceparent` child-span propagation in `forwarder/signing.go`.
+  - Added `.github/workflows/publish-registries.yml` (automated optional publishing to `npm`, `PyPI`, and `crates.io`), hardened `release.yml` with `timeout-minutes: 45`, added animated SVG hero (`assets/demo-hero.svg`), SVG architecture diagram (`assets/architecture-v08.svg`), interactive 12-Sink Builder in `docs/playground/index.html`, and [`docs/HA_CLUSTERING.md`](docs/HA_CLUSTERING.md) + [`docs/SINKS.md`](docs/SINKS.md).
+
 ## [0.7.0] - 2026-12-19
 
 **The Complete Bidirectional Webhook OS — MIT, Zero Paywalls.** Unifies every capability previously paywalled behind Convoy ($999/mo), Hookdeck ($499/mo), Svix ($490/mo), Hookdeck Outpost, and Hook0 inside the 2.8 MB Zero-GC Rust flagship binary (with zero regression on 3.70M req/s edge / 1.36M req/s strict `fsync` WAL performance).

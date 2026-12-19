@@ -1,7 +1,38 @@
 image:
   registry: ghcr.io/dimbulg
-  tag: "0.7.0"
+  tag: "0.8.0"
   pullPolicy: IfNotPresent
+
+# Turnkey Active-Active Multi-Node Zero-GC Rust HA Cluster mode.
+# Enable via `-f deploy/helm/hookguard/values-rust-ha.yaml` to run 3+ HA Rust
+# pods sharing Redis Streams (XREADGROUP + XAUTOCLAIM dead-pod failover),
+# global deduplication, Embeddable Customer Portal, Outbound WaaS, 12 Event Sinks,
+# OpenTelemetry OTLP, and optional enterprise mTLS.
+rustHaCluster:
+  enabled: false
+  replicas: 3
+  ingressPort: 8080
+  uiPort: 4040
+  clusterMode: "all"
+  claimIdleMs: "30000"
+  walSyncMode: "group-commit"
+  workers: "64"
+  otlpEndpoint: ""
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: 2000m
+      memory: 256Mi
 
 # Reference an existing Kubernetes Secret containing:
 #   DATABASE_URL, REDIS_URL, HOOKGUARD_ENCRYPTION_KEY,
